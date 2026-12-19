@@ -1,3 +1,8 @@
+try:
+    from importlib.metadata import version as _pkg_version
+    __version__ = _pkg_version("otters")
+except Exception:  # running from source without install
+    __version__ = "unknown"
 
 # Ok so if you import a module into __init__.py you can then use "import *"
 #   so we'll import all the like basic commodities in here even though PEP something doesn't like this

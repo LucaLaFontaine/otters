@@ -10,3 +10,8 @@ __pycache__/
 
 .kilo
 .kilo/
+
+# Build artifacts
+dist/
+*.egg-info/
+docs/_build/
