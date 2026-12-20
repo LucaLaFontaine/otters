@@ -3,3 +3,8 @@ pydata-sphinx-theme
 myst-parser
 sphinx-design
 tomli; python_version < "3.11"
+requests
+scikit-learn
+scipy
+plotly
+beautifulsoup4

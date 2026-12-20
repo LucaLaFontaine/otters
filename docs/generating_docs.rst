@@ -50,11 +50,22 @@ How the build works
 - To add a new page, create a ``.rst`` (or ``.md``) file in ``docs/`` and list it in the toctree in ``index.rst``.
 - ``readme.rst`` and ``changelog.rst`` pull in the root ``README.md`` and ``changelog.md`` via MyST, so those files have a single source of truth.
 
+Publishing
+----------
+
+The site is published automatically at `https://lucaclafontaine.github.io/otters/ <https://lucaclafontaine.github.io/otters/>`_:
+
+- Every push to ``main`` builds and deploys the docs via the ``docs`` workflow (``.github/workflows/docs.yml``)
+- Pull requests run the same build as a check, but do not deploy
+- The workflow can also be run manually from the *Actions* tab (*Run workflow*)
+
+This requires the one-time repo setting: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+
 Troubleshooting
 ---------------
 
 **ImportError while building**
-    Every documented module is imported at build time, so any third-party dependency that cannot be imported on the docs machine breaks the build (for example ``sklearn``, ``plotly``, or ``bs4`` — just install them; or ``pywin32``, which only exists on Windows). As a fallback, add the offending package to ``autodoc_mock_imports`` in ``conf.py`` — this is already done for ``win32com``, which is Windows-only.
+    Every documented module is imported at build time, so any third-party dependency that cannot be imported on the docs machine breaks the build. Everything the docs build needs beyond the package itself is listed in ``docs/requirements.txt`` (including ``sklearn``, ``plotly``, and ``bs4``, which documented modules import). If something still cannot be installed, add the offending package to ``autodoc_mock_imports`` in ``conf.py`` — this is already done for ``win32com``, which is Windows-only.
 
 **Stale output**
     If theme, CSS, or layout changes do not show up, run ``make clean html``.

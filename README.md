@@ -5,6 +5,8 @@
 
 The site is generated at `docs/_build/html/index.html` — full instructions and troubleshooting are in the docs themselves (*Generating the Docs*)
 
+The docs are also published automatically at https://lucaclafontaine.github.io/otters/ on every push to `main`
+
 ### How to update the package:
 
 **Releasing a new version**
