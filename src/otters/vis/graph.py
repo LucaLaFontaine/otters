@@ -1,19 +1,11 @@
-
-from functools import wraps
-import inspect
-from glob import glob
-
-# within package/mymodule1.py, for example
+from datetime import datetime, timedelta
+from math import isfinite
 import pkgutil
-import yaml
 
 import pandas as pd
-from datetime import date, timedelta, time, datetime
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-
-from otters.wrangle.file_loader import import_config
-
+import yaml
 
 
 class Graph():
@@ -129,19 +121,15 @@ class Plot(Graph):
             cols = self.df.columns
         df = self.df.loc[:, cols]
         for col in cols:
-            # Allows us to decide how many and which levels of the column name we want to keep and then make sure it's a string for the legend
-            if type(col) is str:
-                name = col
-            else:
-                name = col[level]
-                if type(name) is not str:
-                    name = "_".join(name)
+            name = col[level] if isinstance(col, tuple) else col
+            if isinstance(name, tuple):
+                name = "_".join(map(str, name))
             self.fig.add_trace(
                 go.Scatter(
                     y=df[col],
                     x=df.index,
-                    mode='lines',
-                    name=name,
+                    mode='lines+markers' if len(df) == 1 else 'lines',
+                    name=str(name),
                     showlegend=True,
                     **kwargs
                 )
@@ -150,34 +138,8 @@ class Plot(Graph):
         return
     
     def addAreaLines(self, cols=[], stack_group='one', level=-1, **kwargs):
-        if len(cols) == 0:
-            print("No columns passed")
-            cols = self.df.columns
-        df = self.df.loc[:, cols]
-        for col in cols:
-            # Allows us to decide how many and which levels of the column name we want to keep and then make sure it's a string for the legend
-            if type(col) is str:
-                name = col
-            else:
-                name = col[level]
-                if type(name) is not str:
-                    name = "_".join(name)
-            self.fig.add_trace(
-                go.Scatter(
-                    y=df[col],
-                    x=df.index,
-                    mode='lines',
-                    # name="_".join(df[col].squeeze().name),
-                    name=name,
-
-                    showlegend=True,
-                    line=dict(width=0.5),
-                    stackgroup=stack_group,
-                    **kwargs
-                )
-            )
-        self.formatYAxis()
-        return
+        kwargs.setdefault('line', dict(width=0.5))
+        self.addLines(cols, level=level, stackgroup=stack_group, **kwargs)
     
     def addScatter(self, x, y, **kwargs):
         """
@@ -232,23 +194,7 @@ class Plot(Graph):
             )
 
     def formatYAxis(self):
-        
-        numeric_types = ['int16', 'int32', 'int64', 'float16', 'float32', 'float64']
-        
-        # if the data is a series even before it get's squozen down we have to reset it to a df
-        if isinstance(self.df,pd.Series):
-            self.df = self.df.to_frame()
-
-        # need to handle both series 1-d and 2-d arrays
-        if isinstance(self.df.select_dtypes(include=numeric_types).squeeze(),pd.DataFrame):
-            max_value = self.df.select_dtypes(include=numeric_types).squeeze().max().max()
-        elif isinstance(self.df.select_dtypes(include=numeric_types).squeeze(),pd.Series):
-            max_value = self.df.select_dtypes(include=numeric_types).squeeze().max()
-        else:
-            raise TypeError("Please pass a DataFrame or Series")
-        
         self.fig.update_yaxes(
-            range=list([self.yAxisRange[0], max_value*self.yAxisRange[1]]),
             showline=True, 
             linewidth=1, 
             linecolor='#262626', 
@@ -259,36 +205,40 @@ class Plot(Graph):
             tickformat=",",
             )
         
-        # Remove some stuff off the secondary axis by default
-        self.fig['layout']['yaxis2']['title'] = ''
-        self.fig['layout']['yaxis2']['showgrid'] = False
-        
+        self.fig.update_yaxes(selector=lambda axis: axis.overlaying, title_text='', showgrid=False)
+        self._set_y_ranges(*self.yAxisRange)
+
     def boundYAxis(self):
-        """
-        **Should be replaced by the folloifing:**
-        self.fig.update_yaxes(autorange="max", autorangeoptions_include=0)  
+        """Bound each axis to include zero and the full range of its traces."""
+        if self.fig.data:
+            self._set_y_ranges(0, 1)
 
-        Bounds the range of each y axis to the traces currently present on the plot
-        This is way too complicated, but I need to move on
-        """
-        # Get all the y_maxes on the plot and their y axis
-        y_maxes = [{'yaxis':item['yaxis'], 'max':item['y'].max()} for item in self.fig.data]
+    def _set_y_ranges(self, lower, scale):
+        bounds = {}
+        if not self.fig.data and not self.df.empty:
+            bounds['yaxis'] = (self.df.min().min(), self.df.max().max())
+        stacks = {}
+        for trace in self.fig.data:
+            if getattr(trace, 'y', None) is None:
+                continue
+            axis = 'yaxis' + (trace.yaxis or 'y')[1:]
+            values = pd.Series(trace.y, index=trace.x, dtype=float)
+            if getattr(trace, 'stackgroup', None):
+                # Align stack layers by x, keeping each intermediate peak.
+                key = (axis, trace.xaxis or 'x', trace.stackgroup)
+                if key in stacks:
+                    values = stacks[key].add(values, fill_value=0)
+                stacks[key] = values
+            minimum, maximum = values.min(), values.max()
+            if pd.notna(maximum):
+                low, high = bounds.get(axis, (minimum, maximum))
+                bounds[axis] = min(low, minimum), max(high, maximum)
 
-        # Create a dict of the y_maxes sorted by max. Then update another dict with the highest max for that axis, creating a "set" of the axes with the highest max
-        y_maxes_set = {}
-        y_maxes_dict = [{ymax['yaxis'] : ymax['max']} for ymax in sorted(y_maxes, key=lambda x: x['max'])]
-        for axis in y_maxes_dict:
-            y_maxes_set.update(axis)
-
-        # the primary axis is 'null' so that's how I'm checking for a secondary axis. 
-            # Notice this will only work with 2 axes, but who cares
-        for axis in y_maxes_set.items():
-            if axis[0]:
-                sec_y = True
-            else:
-                sec_y=False
-            self.fig.update_yaxes(range=[0,axis[1]], secondary_y=sec_y)
-        return
+        for axis, (minimum, peak) in bounds.items():
+            if pd.notna(peak):
+                bottom = min(lower, minimum * scale) if lower == 0 else lower
+                top = max(0, peak * scale)
+                self.fig.update_layout({axis: dict(range=[bottom, top], autorange=False)})
     
     def scaleDTick(self):
         dateDifference = (self.df.index[-1]-self.df.index[0]).days
@@ -311,26 +261,36 @@ class Plot(Graph):
         return dTick
     
     def setYAxisRange(self):
-        self.yAxisRange = self.config['yAxisRange']
-        if type(self.yAxisRange) == str:
-            self.yAxisRange = [eval(x) for x in self.yAxisRange.split(', ')]
+        bounds = self.config['yAxisRange']
+        if isinstance(bounds, str):
+            bounds = bounds.split(',')
+        error = 'yAxisRange must contain two finite numbers'
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or any(isinstance(x, bool) for x in bounds)):
+            raise ValueError(error)
+        try:
+            lower, scale = map(float, bounds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(error) from exc
+        if not isfinite(lower) or not isfinite(scale):
+            raise ValueError(error)
+        self.yAxisRange = [lower, scale]
 
     def createTimeline(self, df):
-        """
-        Creates a standalone timeline from a supplied events DataFrame  
+        """Plot the first two event columns, using the datetime index or first column for dates."""
+        import textwrap
 
-        Paramaters:
-        df: DataFrame, Required
-        > Should be format: ['Timsetamp', 'Name'].  
-        It only takes the first 2 columns so you can put like a description or whatever after. Eventually a description will be rolled into hover text
-        
-        """
-        df['ZeroCol'] = 1
+        dates = df.index if isinstance(df.index, pd.DatetimeIndex) else pd.to_datetime(df.iloc[:, 0])
+        if df.shape[1] == 1:
+            details, names = dates, df.iloc[:, 0]
+        else:
+            details, names = df.iloc[:, 0], df.iloc[:, 1]
+        start, end = dates.min(), dates.max()
         # Add just the time series
         self.fig.add_trace(
             go.Scatter(
                 y=[0],
-                x=[self.df.index.min()],
+                x=[start],
                 mode='lines',
                 name=self.title,
                 showlegend=False
@@ -338,41 +298,24 @@ class Plot(Graph):
         )
         padding = timedelta(days=30)
         self.fig.update_xaxes(
-            range=[self.df.index.min()-padding, self.df.index.max()+padding],
+            range=[start-padding, end+padding],
             tickfont=dict(
                 size=15,
             ),
             ticklabelposition = 'outside right',
-            title='If anyone knows how to style a timeline email me at luka@aol.com',
-            # title
-            # gridcolor='#000'
+            title=self.xTitle,
         )
 
-        from random import randint, uniform
-        import textwrap
-
-        colours = [
-            'rgba(8, 84, 158,1)',
-            'rgba(255, 136, 62,1)',
-            'rgba(146, 92, 59,1)',
-            'rgba(204, 158, 115,1)',
-            'rgba(223, 197, 79,1)',
-            'rgba(148, 0, 28,1)',            
-        ]
-
         yPos = [0, 0.3, 0.60, 0.9]
-
-
-        i=0 # don't leave this implementation this way with the i
-        for row in self.df.iterrows():
+        for i, (timestamp, detail, name) in enumerate(zip(dates, details, names)):
             colour = 'rgba(8, 84, 158,1)'
             colour2 = 'rgba(255, 136, 62,1)'
-            
-            ran = round(uniform(-1, 1), 1)
-            self.fig.add_vline(x=row[0], line_width=5, line_color=colour)
+            lines = textwrap.wrap(str(detail), width=13, break_long_words=False)
+            self.fig.add_vline(x=timestamp, line_width=5, line_color=colour)
             self.fig.add_annotation(y=1-(yPos[i%4]),
-                            x=row[0],
-                            text="<b>"+row[1][1]+":<br>"+"<br>".join(textwrap.wrap(row[1][0],width =13, break_long_words=False))+"</b>",
+                            yref='paper',
+                            x=timestamp,
+                            text=f"<b>{name}:<br>{'<br>'.join(lines)}</b>",
                             showarrow=False,
                             # yshift=20, 
                             xshift=-2.5,
@@ -386,8 +329,6 @@ class Plot(Graph):
                             borderpad=2,
                             )
             
-            i += 1
-            
         self.fig.update_yaxes(
             visible = False,
             
@@ -395,11 +336,9 @@ class Plot(Graph):
         return
     
     def sparklines(self, cols=None, colWidth=3, yTitles=None, **kwargs):
-        if not cols:
+        if cols is None or len(cols) == 0:
             cols = self.df.columns
-        # for col in cols:
-        
-        if not yTitles:
+        if yTitles is None or len(yTitles) == 0:
             yTitles = ['' for col in cols]
         elif type(yTitles) is str:
             yTitles = [yTitles for col in cols]
@@ -409,7 +348,7 @@ class Plot(Graph):
         fig = make_subplots(
             rows=numRows, 
             cols=colWidth,
-            subplot_titles=cols
+            subplot_titles=[str(col) for col in cols]
         )
         
         self.full_setup(fig=fig)
@@ -421,7 +360,7 @@ class Plot(Graph):
                     go.Scatter(
                         x=self.df[col].dropna().index, 
                         y=self.df[col].dropna(),
-                        name=col
+                        name=str(col)
                     ),
                     row=row, 
                     col=i+1
@@ -441,4 +380,3 @@ class Plot(Graph):
 
         self.fig.update_yaxes(autorange="max", autorangeoptions_include=0)
         return
-

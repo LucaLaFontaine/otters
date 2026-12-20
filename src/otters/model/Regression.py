@@ -1,50 +1,73 @@
-"""
-We're gonna use scikit-learn regression for now. This should be abstract enough to change the package out or build models from scratch wihtou haffecting the API
-"""
+"""Linear regression, inference and baseline reports for energy observations."""
 
-from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression
+from babel.numbers import format_decimal
 from scipy import stats
-from math import sqrt
-import openpyxl
-import locale
+from sklearn.linear_model import LinearRegression as SklearnRegression
 
 from ..vis.graph import Graph
 
-class LinearRegression(LinearRegression):
+
+def _align_target(X, y):
+    if isinstance(X, (pd.DataFrame, pd.Series)) and isinstance(y, (pd.DataFrame, pd.Series)):
+        if isinstance(X.index, pd.DatetimeIndex) or isinstance(y.index, pd.DatetimeIndex):
+            if (len(X) != len(y) or not X.index.is_unique or not y.index.is_unique
+                    or X.index.hasnans or not X.index.isin(y.index).all()):
+                raise ValueError('X and Y must have unique, matching timestamps')
+            return y.reindex(X.index)
+    return y
+
+
+class LinearRegression(SklearnRegression):
+    """Ordinary least squares with a fitted intercept by default.
+
+    ``t`` and ``p`` have one row per target and one column per predictor.
+    ``intercept_p`` is unavailable when the intercept is fixed at zero.
     """
-    LinearRegression class after sklearn's, but calculate t-statistics
-    and p-values for model coefficients (betas).
-    Additional attributes available after .fit()
-    are `t` and `p` which are of the shape (y.shape[1], X.shape[1])
-    which is (n_features, n_coefs)
-    This class sets the intercept to 0 by default, since usually we include it
-    in X.
-    """
 
-    def __init__(self, fit_intercept=True, copy_X=True,
-                 n_jobs=1):
-        self.fit_intercept = fit_intercept
-        self.copy_X = copy_X
-        self.n_jobs = n_jobs
-        # if not "fit_intercept" in kwargs:
-        #     kwargs['fit_intercept'] = False
-        super(LinearRegression, self).__init__()
+    def __init__(self, fit_intercept=True, copy_X=True, n_jobs=1):
+        super().__init__(fit_intercept=fit_intercept, copy_X=copy_X, n_jobs=n_jobs)
 
-    def fit(self, X, y, n_jobs=1):
-        self = super(LinearRegression, self).fit(X, y, n_jobs)
-
-        sse = np.sum((self.predict(X) - y) ** 2, axis=0) / float(X.shape[0] - X.shape[1])
-        se = np.array([
-            np.sqrt(np.diagonal(sse[i] * np.linalg.inv(np.dot(X.T, X))))
-                                                    for i in range(sse.shape[0])
-                    ])
-
-        self.t = self.coef_ / se
-        self.p = 2 * (1 - stats.t.cdf(np.abs(self.t), y.shape[0] - X.shape[1]))
+    def fit(self, X, y):
+        y = _align_target(X, y)
+        design = np.asarray(X, dtype=float)
+        if design.ndim != 2:
+            raise ValueError('Expected a 2D array of predictors')
+        if len(design) <= design.shape[1] + int(self.fit_intercept):
+            raise ValueError('More observations than fitted parameters are required for inference')
+        if self.fit_intercept:
+            # Center before the fit: sklearn may overwrite X when copy_X=False.
+            center = design.mean(axis=0)
+            design = design - center
+        super().fit(X, y)
+        if self.rank_ < self.n_features_in_:
+            raise ValueError('Regression design is rank deficient')
+        self.df_resid_ = len(design) - self.rank_ - int(self.fit_intercept)
+        target = np.asarray(y, dtype=float).reshape(len(design), -1)
+        if self.fit_intercept:
+            target = target - target.mean(axis=0)
+        coefficients = np.atleast_2d(self.coef_)
+        residual = target - design @ coefficients.T
+        variance = np.sum(residual ** 2, axis=0) / self.df_resid_
+        # Compute slope variances in centered coordinates, then transform the
+        # intercept variance back to the original origin (x = 0).
+        inverse = np.linalg.pinv(design)
+        diagonal = np.sum(inverse ** 2, axis=1)
+        if self.fit_intercept:
+            diagonal = np.append(diagonal, 1 / len(design) + np.sum((center @ inverse) ** 2))
+            coefficients = np.column_stack((coefficients, self.intercept_))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            t = coefficients / np.sqrt(variance[:, None] * diagonal)
+        p = 2 * stats.t.sf(np.abs(t), self.df_resid_)
+        self.intercept_p = p[:, -1] if self.fit_intercept else None
+        self.t = t[:, :self.n_features_in_]
+        self.p = p[:, :self.n_features_in_]
         return self
+
+    def score(self, X, y, sample_weight=None):
+        return super().score(X, _align_target(X, y), sample_weight=_align_target(X, sample_weight))
+
 
 class Models():
     def __init__(self):
@@ -95,6 +118,8 @@ class Model():
             'end' : None,
             'description' : '',
             'fit_intercept' : True,  
+            'copy_X': True,
+            'n_jobs': 1,
             'just_baseline' : True,  
             'mapping' : {},
         }
@@ -103,23 +128,26 @@ class Model():
         # unpack the arguments and assign them to self.{argName}
         for arg in options.keys():
             self.__setattr__(arg, options[arg])
+        self.mapping = self.mapping or {}
 
-        self.x = pd.DataFrame(x)
-        self.X = self.x#
-        # If you have no start and end this will fail
-        # self.x = self.x.loc[(self.x.index >= self.start) & (self.x.index <= self.end), :]
-
-        self.y = pd.DataFrame(y)
-        self.Y = self.y
-        # self.y = self.y.loc[(self.y.index >= self.start) & (self.y.index <= self.end), :]
-
-        return
+        self.X, self.Y = pd.DataFrame(x), pd.DataFrame(y)
+        if len(self.X) != len(self.Y):
+            raise ValueError('X and Y must have the same number of observations')
+        if isinstance(self.X.index, pd.DatetimeIndex) or isinstance(self.Y.index, pd.DatetimeIndex):
+            # Only unlabeled arrays may rely on row order when paired with a time series.
+            if not isinstance(y, (pd.Series, pd.DataFrame)):
+                self.Y.index = self.X.index
+            if not isinstance(x, (pd.Series, pd.DataFrame)):
+                self.X.index = self.Y.index
+            self.Y = _align_target(self.X, self.Y)
+        self.x, self.y = self.X, self.Y
 
 class Regression(Model):
     def __init__(self, x, y, name, parent=None, **kwargs):
         self.parent = parent
         super().__init__(x, y, name, **kwargs)
-
+        if self.Y.shape[1] != 1:
+            raise ValueError('A regression report requires exactly one target')
         self.regress()
         self.getR2()
         self.getCV()
@@ -128,52 +156,27 @@ class Regression(Model):
     
     def regress(self):
 
-        if self.start and self.end:
-            self.x = self.x.loc[(self.x.index >= self.start) & (self.x.index <= self.end), :]
-        else:
-            self.x = self.x
-
-        if self.start and self.end:
-            self.y = self.y.loc[(self.y.index >= self.start) & (self.y.index <= self.end), :]
-        else:
-            self.y = self.y
-        self.reg = LinearRegression(fit_intercept=self.fit_intercept).fit(self.x, self.y)
-        return
+        mask = np.ones(len(self.X), dtype=bool)
+        if self.start is not None:
+            mask &= self.X.index >= self.start
+        if self.end is not None:
+            mask &= self.X.index <= self.end
+        self.x, self.y = self.X.loc[mask], self.Y.loc[mask]
+        self.reg = LinearRegression(fit_intercept=self.fit_intercept, copy_X=self.copy_X, n_jobs=self.n_jobs)
+        # Keep potentially mixed numeric and text labels in the report, not in sklearn.
+        self.reg.fit(self.x.to_numpy(dtype=float, copy=not self.copy_X), self.y)
     
     def getR2(self):
-        r2 = self.reg.score(self.x, self.y)
-        n_samples = len(self.y)
-        n_predictors = self.x.shape[1]
+        r2 = self.reg.score(self.x.to_numpy(), self.y)
+        self.score = 1 - (1 - r2) * (len(self.y) - 1) / self.reg.df_resid_
 
-        # Calculate adjusted R2
-        self.score = 1 - (1 - r2) * (n_samples - 1) / (n_samples - n_predictors - 1)
-        return
-    
-    def getCVRMSE(self, just_baseline=True):
-        """
-        Take the coefficient of variation of the residual.  
-
-        Basically tells you the total error of the model against the actual
-
-        **Parameters:**  
-        >**None**
-
-        **Returns:**  
-        >**float**
-        """
-        
-        # regenerate the df. not super efficient but needed to decide wheter to take morte than the baseline
-        ## This line was resettin the just_baseline
-            # self.just_baseline = just_baseline
-        self.to_frame(just_baseline=just_baseline)
-        df = self.df.copy()
-        # if just_baseline==True:
-        #     df = df.loc[(df.index >= self.start) & (df.index <= self.end)]
-        # create the residuals/diff column temporarily
-        df['residuals', 'diff'] = df.loc[:, ('Y', slice(None))].squeeze() - df.loc[:, ('Y_hat', slice(None))].squeeze()
-        standard_error = np.std(df['residuals', 'diff'])    
-        cvrmse = (1/df.loc[:, ('Y', slice(None))].mean())*standard_error
-        self.cvrmse = cvrmse[0]
+    def getCVRMSE(self, just_baseline=None):
+        """Return root mean squared prediction error divided by the observed mean."""
+        frame = self.to_frame(just_baseline=just_baseline)
+        observed = frame['Y'].iloc[:, 0]
+        residual = observed - frame['Y_hat'].iloc[:, 0]
+        mean = observed.mean()
+        self.cvrmse = np.sqrt((residual ** 2).mean()) / mean if mean else np.nan
         return self.cvrmse
     
     def stats(self):
@@ -190,75 +193,44 @@ class Regression(Model):
         mean = self.y[self.y != 0].mean()
         std = self.y[self.y != 0].std()
 
-        self.cv = std/mean*100
-        self.cv = self.cv[0]
+        self.cv = (std / mean * 100).iloc[0]
         return self.cv
     
     def to_frame(self, just_baseline=None, mapping=None):
-        if just_baseline != just_baseline:
+        if just_baseline is None:
             just_baseline = self.just_baseline
-        if just_baseline:
-            X = self.x.copy()  
-            Y = self.y.copy()  
-        else:
-            X = self.X.copy()  
-            Y = self.Y.copy()
-
-        X.columns = pd.MultiIndex.from_product([['X'], X.columns, ])
-        Y.columns = pd.MultiIndex.from_product([['Y'], Y.columns, ])
-        Y_hat = self.reg.coef_*X
-        Y_hat = Y_hat.sum(axis=1)
-        Y_hat = Y_hat + self.reg.intercept_
-        Y_hat.rename(('Y_hat', "Model"), inplace=True)
-        Y_hat = Y_hat.to_frame()
-        # Y_hat.rename(columns={"Y":"Y_hat"}, inplace=True)
-        Y_hat.columns = Y_hat.columns.set_levels(['Y_hat'], level=0)
-        X['intercept', 'intercept'] = self.reg.intercept_[0]
-
-        self.df = pd.concat([Y_hat, Y, X], axis=1)
-
+        X, Y = (self.x, self.y) if just_baseline else (self.X, self.Y)
+        prediction = pd.DataFrame(self.reg.predict(X.to_numpy()), index=X.index, columns=['Model'])
+        intercept = pd.DataFrame({'intercept': np.asarray(self.reg.intercept_).item()}, index=X.index)
+        self.df = pd.concat({'Y_hat': prediction, 'Y': Y, 'X': X, 'intercept': intercept}, axis=1)
         if mapping:
             self.mapping = mapping
-        
-        self.df.rename(columns=self.mapping, level=-1, inplace=True)
-
+        if self.mapping:
+            self.df = self.df.rename(columns=self.mapping, level=-1)
         return self.df
-    
-    def model_component_graph(self, mapping=None, title='Model Component Graph', just_baseline=False, **kwargs):
-        if mapping:
-            print("mapping exists")
-            self.mapping = mapping
-        # self.remapColumnNames()
-        # regenerate the df. not super efficient
-        self.just_baseline = just_baseline
-        self.to_frame()
-        df = self.df.copy()
-        df.loc[:, ('X', slice(None))] *= np.array(self.reg.coef_)
-        # df.rename(columns=mapping, level=-1, inplace=True)
+
+    def model_component_graph(self, mapping=None, title='Model Component Graph', just_baseline=None, **kwargs):
+        df = self.to_frame(just_baseline=just_baseline, mapping=mapping).copy()
+        for col, coefficient in zip(df['X'].columns, self.reg.coef_[0]):
+            df['X', col] = df['X', col] * coefficient
         lp = Graph(df, title=title, **kwargs)
-        df.sort_index(ascending=[1, 0], inplace=True, axis=1)
         lp.plot.addAreaLines(df.loc[:, (['intercept', 'X'], slice(None))].columns)
         lp.plot.addLines(df.loc[:, ('Y', slice(None))].columns, level=slice(0, 2), line=dict(width=5, color="rgba(196, 30, 58, 1)"))
         lp.plot.addLines(df.loc[:, ('Y_hat', slice(None))].columns, line=dict(width=5, color="rgba(68, 114, 96, 1)"))
         return lp
     
     def getRegEquation(self, mapping=None, language="fr_FR", grouping=True):
-        locale.setlocale(locale.LC_ALL, language)  # or de_DE, etc.
+        """Format model terms with the requested locale, without changing process settings."""
         if mapping:
             self.mapping = mapping
-        # self.remapColumnNames()
+        def number(value):
+            mantissa, marker, exponent = f'{value:.6g}'.partition('e')
+            text = format_decimal(mantissa, locale=language, group_separator=grouping,
+                                  decimal_quantization=False)
+            return text.replace('\u202f', ' ') + marker + exponent
 
-        equationXs = list(zip(self.df.loc[:, ("X", slice(None))].columns.get_level_values(-1), self.reg.coef_[0]))
-
-        # equationXs = ["[{}]*{:,.6g}".format(termName, termCoef).replace(",", " ").replace(".", ",") for termName, termCoef in equationXs]
-
-        # "\u202f" is a french "narrow space" which is not an actual fucking space. Fuck you french people. Must be replaced with a regular space
-        equationXs = [f"[{termName}]*{locale.format_string('%.6g', termCoef, grouping=grouping)}".replace("\u202f", " ") for termName, termCoef in equationXs]
-
-        equationXs = " + ".join(equationXs)
-
-        # "\u202f" is a french "narrow space" which is not an actual fucking space. Fuck you french people. Must be replaced with a regular space
-        equationStr = """Modèle = {} + {}""".format(locale.format_string('%.6g', self.reg.intercept_[0], grouping=grouping), equationXs).replace("\u202f", " ") 
-        self.equation = equationStr
-        
-        return equationStr
+        terms = [number(np.asarray(self.reg.intercept_).item())]
+        for name, coefficient in zip(self.x.columns, self.reg.coef_[0]):
+            terms.append(f'[{self.mapping.get(name, name)}]*{number(coefficient)}')
+        self.equation = 'Modèle = ' + ' + '.join(terms)
+        return self.equation

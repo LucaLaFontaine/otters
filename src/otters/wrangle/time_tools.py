@@ -1,13 +1,12 @@
-import pandas as pd
-import gc
-from math import ceil
 from datetime import datetime, timedelta, date, time
-from dateutil.relativedelta import relativedelta, MO
+
+import pandas as pd
 
 def str2dt(df, timeCol='', drop=True, index_name="Timestamp", **datetime_args):
     """
     Finds the timestamp in a dataframe, translates it to_datetime, renames it "Timestamp", and sets it as the index
-    Bumps the index to the first column if it isn't a timestamp
+    Unless timeCol is specified, an existing DatetimeIndex takes precedence.
+    When replacing the index, pass drop=False to retain it as a column.
 
     df: DataFrame, required
     timeCol: string, Default: empty
@@ -20,36 +19,32 @@ def str2dt(df, timeCol='', drop=True, index_name="Timestamp", **datetime_args):
     
     :return:  DataFrame
     """
-    df = df.copy()
-    gc.collect()
+    if timeCol in ('', None) and isinstance(df.index, pd.DatetimeIndex):
+        df = df.copy()
+        df.columns = df.columns.map(str)
+        df.index = pd.to_datetime(df.index, **datetime_args).rename(index_name)
+        return df
 
-    commonNames = ['timestamp', 'Date/Time', 'Date', 'Time', "Date and time", "Date & time"]
-    names = [timeCol] if timeCol else commonNames
-    df.reset_index(inplace=True, drop=drop)
-    
-    # Cast columns to str
+    names = {'timestamp', 'date/time', 'date', 'time', 'date and time', 'date & time'}
+    if timeCol not in ('', None):
+        names = {str(timeCol).lower()}
+    df = df.reset_index(drop=drop)
     df.columns = [str(col) for col in df.columns]
-
-    # Get matches with names in the df
-    matches = [col for col in set(df.columns) if col.lower() in (name.lower() for name in names)]
-
+    matches = [col for col in df.columns if col.lower() in names]
     if not matches:
-        raise Exception(f"No timestamp columns found.")
-    elif len(matches) > 1:
-        raise Exception(f"There are multiple possible timestamps in your df, shown here:\n{matches}")
-    else:
-        df[index_name] = pd.to_datetime(df[matches[0]], **datetime_args)
-        df.set_index(df[index_name], drop=True, inplace=True)
-        df.drop([index_name, matches[0]], axis=1, inplace=True, errors='ignore')
+        raise ValueError('No timestamp columns found.')
+    if len(matches) > 1:
+        raise ValueError(f'Multiple possible timestamp columns: {matches}')
+    df.index = pd.to_datetime(df.pop(matches[0]), **datetime_args).rename(index_name)
     return df
 
 def time2timedelta(s, format='%H%M'):
-    s = s.copy()
-    s = s.squeeze()
-    
-    s = (pd.to_datetime(s.astype(str).str.zfill(4), format=format))
-    s = pd.to_timedelta(s.dt.strftime('%H:%M:%S'))
-    return s
+    if isinstance(s, pd.DataFrame):
+        s = s.squeeze(axis='columns')
+    # A missing cell can turn integer HHMM values into floats, e.g. 930.0.
+    values = s.astype('string').str.replace(r'\.0+$', '', regex=True).str.zfill(4)
+    timestamps = pd.to_datetime(values, format=format)
+    return timestamps - timestamps.dt.normalize()
 
 def getLastNWeeks(df, n, weekday=0, hour=0, minute=0):
     """
@@ -63,12 +58,9 @@ weekday: int, Default 0 (0=Monday, 6=Sunday)
 
 Returns: DataFrame
     """
-    # Get the last monday as the root of the week. subtract n weeks from there and add weekdays in that week
-    # We actually want n+1 because we want the week previous to this one in addition to the days so far of this week.
-    dayOne = date.today() + relativedelta(weekday=(MO(-(n+1)))) + timedelta(days=weekday)
-
-    # Get the first row in the the df
-    startDatetime = datetime.combine(dayOne, time(hour, minute))
+    today = date.today() if df.index.tz is None else datetime.now(df.index.tz).date()
+    dayOne = today - timedelta(days=(today.weekday() - weekday) % 7, weeks=n)
+    startDatetime = pd.Timestamp(datetime.combine(dayOne, time(hour, minute)), tz=df.index.tz)
     if isinstance(df, pd.Series):
         df = df.to_frame()
 
@@ -103,47 +95,42 @@ def selectiveResample(df, freq, meanCols, sumCols, colOrder=None):
     return df
 
 def resample_irregular_monthly_events(df, start_col = 'De', end_col = 'À', day_col = 'Days', event_dates_inclusive=True):
+    """Prorate additive numeric columns by each period's calendar days per month.
+
+    Start dates are included. End dates are included unless
+    ``event_dates_inclusive`` is false. Overlapping bills contribute their own
+    amounts, but each covered day counts only once in ``day_col``. Unbilled
+    months are omitted. Exclude numeric identifiers and rates before calling.
     """
-    **UNTESTED** Resample a set of periods (usually bills) that have have a start and end date.  
+    starts = pd.DatetimeIndex(df[start_col])
+    ends = pd.DatetimeIndex(df[end_col])
+    if not (starts <= ends).all():
+        raise ValueError("Each billing period needs valid start and end dates in chronological order")
 
-    Takes the entire period from the first start date to the last end date and resamples the data daily. Adds a date column. Resamples the data back to sum of monthly and counts the days as well, giving a final sum per month and a day count for that month.  
+    starts, ends = starts.normalize(), ends.normalize()
+    if event_dates_inclusive:
+        ends = ends + pd.DateOffset(days=1)
+    elif (starts == ends).any():
+        raise ValueError("An end-exclusive billing period must cover at least one day")
 
-    :param df: DataFrame with the data to be resctrutures. Will ignore any non-numerical columns
-    :type df: DataFrame, required 
+    # In start order, only dates beyond the furthest previous end are new.
+    covered_until = starts.min()
+    parts = []
+    for row in starts.argsort():
+        start, end = starts[row], ends[row]
+        duration = (end.date() - start.date()).days
+        while start < end:
+            month = start.replace(day=1)
+            stop = min(end, month + pd.offsets.MonthBegin())
+            share = (stop.date() - start.date()).days / duration
+            new_days = max(0, (stop.date() - max(start, covered_until).date()).days)
+            parts.append((row, month, share, new_days))
+            covered_until = max(covered_until, stop)
+            start = stop
 
-    :param start_col: Column with the start date for the period,
-    :type start_col: str, default "De"
-
-    :param end_col: Column with the end date for the period
-    :type end_col: str, default "À"
-
-    :param day_col: Name of the day column that counts date occurences
-    :type day_col: str, default "Days"    
-    
-    :param event_dates_inclusive: Whether the dates in the event are inclusive. This is normally the case for events and usually is for bills as well
-    :type event_dates_inclusive: bool, default True
-    
-    :return:  DataFrame
-
-    """ 
-    dfR = df.reset_index(drop=True)
-
-    # normalize the event to the number of days in the cycle
-    # Need to add one to the date delta because bill dates are inclusive. But they aren`t always inclusive...
-    
-    for col in dfR.select_dtypes(include='number'):#.columns.drop([start_col, end_col]):
-        dfR[col] = dfR.apply(lambda x: x[col] / ((x[end_col] - x[start_col]).days + int(event_dates_inclusive)), axis=1)
-
-    dfR = pd.concat([dfR.set_index(start_col), dfR.set_index(end_col)]).drop([start_col, end_col], axis=1)
-    dfR = dfR[~dfR.index.duplicated(keep="first")]
-    dfR.index = pd.to_datetime(dfR.index)
-    dfR.index.name = start_col
-
-    dfR = dfR.select_dtypes("number")
-    dfR = dfR.resample("D").first()
-    dfR = dfR.ffill()
-
-    dfR[day_col] = 1
-    dfR = selectiveResample(dfR, 'MS', [], dfR.columns) 
-
-    return dfR
+    parts = pd.DataFrame(parts, columns=["row", "month", "share", "days"])
+    amounts = df.drop(columns=[start_col, end_col]).select_dtypes("number")
+    allocated = amounts.iloc[parts["row"]].reset_index(drop=True).mul(parts["share"], axis=0)
+    allocated[day_col] = parts["days"]
+    allocated.index = pd.DatetimeIndex(parts["month"], name=start_col)
+    return allocated.groupby(level=0).sum(min_count=1)

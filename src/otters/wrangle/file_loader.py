@@ -1,34 +1,32 @@
 """
 The file_loader module provides functions used to load data from files (excel, csv, pdf, etc) or into files.
 """
-import pandas as pd
-import yaml
-import os
+from copy import copy
 from glob import glob
-import inspect
 import warnings
 import re
 from pathlib import Path
 
-from .wrangler import two_letter_month_to_number
-from .time_tools import selectiveResample, resample_irregular_monthly_events
-
+import pandas as pd
+import yaml
 import pymupdf
 import tabula
 import openpyxl
 from openpyxl.worksheet.dimensions import ColumnDimension, DimensionHolder
 from openpyxl.utils import get_column_letter
-os.environ["XLWINGS_LICENSE_KEY"] = "noncommercial"
+
+from .wrangler import two_letter_month_to_number
+from .time_tools import resample_irregular_monthly_events
+
 
 def replace_backslashes_in_dict(dictionary):
-    for key, val in dictionary.items():
-        if isinstance(val, list):
-            # dictionary.update({key: replace_backslashes_in_dict(val)})
-            dictionary.update({key: [term.replace('\\', "/") for term in val]})
-        elif isinstance(val, dict):
-            dictionary.update({key: replace_backslashes_in_dict(val)})
-        elif isinstance(val, str):
-            dictionary.update({key: val.replace('\\', "/")})
+    if isinstance(dictionary, str):
+        return dictionary.replace('\\', '/')
+    if isinstance(dictionary, list):
+        return [replace_backslashes_in_dict(value) for value in dictionary]
+    if isinstance(dictionary, dict):
+        for key, value in dictionary.items():
+            dictionary[key] = replace_backslashes_in_dict(value)
     return dictionary
 
 def import_config(config_folder='', recursive=True):
@@ -48,37 +46,28 @@ def import_config(config_folder='', recursive=True):
     > **dict**
     """
 
-    # Hnadle relative or abs path
-    config_folder = str(Path(config_folder).expanduser().resolve())
-
-    # Load any config files
-    if recursive == True:
-        yamlFiles = glob(config_folder+'/**/*config.yaml', recursive=True)
-        xlFiles = glob(config_folder+'/**/*config.xlsx', recursive=True)
-    else:
-        yamlFiles = glob(config_folder+'/./*config.yaml', recursive=False)
-        xlFiles = glob(config_folder+'/./*config.xlsx', recursive=True)
-
-    yamlFiles = [file.replace(os.getcwd(), '') for file in yamlFiles]
-    xlFiles = [file.replace(os.getcwd(), '') for file in xlFiles]
-    xlFiles = [file for file in xlFiles if '~' not in file]
+    pattern = Path(config_folder).expanduser().resolve() / '*'
+    yamlFiles = getFiles(pattern, recursive, ['config.yaml'])
+    xlFiles = [file for file in getFiles(pattern, recursive, ['config.xlsx']) if '~' not in Path(file).name]
 
     if yamlFiles or xlFiles:
         print(f'Loading config files: {yamlFiles+xlFiles}')
     else:
-        configFile = 'config.yaml'
-        func_dir_path = '/'.join(os.path.abspath(inspect.getfile(import_config)).split('\\')[0:-1])
-        print(f"""There doesn't appear to be a config file in the supplied folder. No config was imported""")
+        print("There doesn't appear to be a config file in the supplied folder. No config was imported")
 
     config = {}
     for file in yamlFiles:
         print(f"file: {file}")
         with open(file, encoding='utf8') as f:
             try:
-                config.update(yaml.load(f, Loader=yaml.FullLoader))
-            except:
-                raise Exception("That didn't work, the bug shown above is likely a bug in your config file")
-            f.close()
+                data = yaml.load(f, Loader=yaml.FullLoader)
+                if data is None:
+                    continue
+                if not isinstance(data, dict):
+                    raise TypeError("Expected a YAML mapping")
+                config.update(data)
+            except (yaml.YAMLError, TypeError) as exc:
+                raise ValueError(f"Invalid configuration in {file}: {exc}") from exc
 
     for file in xlFiles:
         df = pd.read_excel(file)
@@ -110,11 +99,17 @@ def getFiles(path='*', recursive=False, fileTypes=['']):
     **Returns:**  
     > **list**  
     """
+    path = Path(path).expanduser()
+    if path.is_dir():
+        path = path / '*'
+    if recursive and '**' not in path.parts:
+        path = path.parent / '**' / path.name
+
     files = []
     for fileType in fileTypes:
-        files.extend(glob(path+fileType, recursive=recursive))
+        files.extend(glob(f'{path}{fileType}', recursive=recursive))
 
-    return list(set(files))
+    return list(dict.fromkeys(file for file in files if Path(file).is_file()))
 
 def getExcelDFs(path='*', recursive=False, verbose=False,):
     """
@@ -174,86 +169,43 @@ def formatData(wb_name, sheet='Sheet1'):
     ws.column_dimensions = dim_holder
 
     for row in ws.iter_rows():
-        for cell in row:      
-            cell.alignment =  cell.alignment.copy(wrapText=True)
-        break # Oof lol, a break in production. Somebody bonk this guy
+        for cell in row:
+            alignment = copy(cell.alignment)
+            alignment.wrap_text = True
+            cell.alignment = alignment
 
     wb.save(wb_name)
     wb.close()
     return
 
 def save2xl(df, file='', sheet='Data', startCell=[3, 2], table=True, visible=False):
-    import xlwings as xw
-    """
-    IN DEVELOPMENT, PROBABLY WILL NOT WORK  
-
-    Saves a DataFrame to an excel file  
-     
-    It will either overwrite the sheet in an existing file or create a new one  
-
-    Accepts relative or absolute paths  
-    """
-    if glob(file):
-        xw.Book(file).sheets[sheet]
-    else:
-        
-        xw.Book().sheets[sheet]
-    
-    #     Clear Filters
-    if sheet.api.AutoFilter:
-        sheet.api.AutoFilter.ShowAllData()
-
-    #get the number of columns/rows the query has
-    queryCols, queryRows = createDF(sheet).shape
-    print(queryCols)
-#     queryRows = createDF(sheet).shape[0]
-    #if queryCols is less than the # of columns the Python makes, we'll insert those columns as blanks and then paset the Python overtop.
-    if (df.shape[1] > queryCols):
-        for col in range(queryCols+2, df.shape[1]+2):
-            sheet.api.Columns(queryCols+2).Insert()
-    
-    #Paste the treated DataFrame into excel
-    sheet.range(startCell).expand('table').options(index=True, header=True, empty="0").value = df  
-
-    sht = xw.Book(fileOut).sheets['Data']
-    # Put an if here being like: If it's a timestamp then format it nicely as a timeseries
-    return
+    """The experimental xlwings writer is not supported."""
+    raise NotImplementedError("save2xl is not supported; use DataFrame.to_excel instead")
 
 def standardize_num_format(df):
-    """Undocumented
-    Source: C:/Users/LucaLafontaine/AKONOVIA/EMO - Documents/002-ALCOVI/22-673 VSL - Ajustement Lufa/1-Intrant/Factures/Énergir/read_JCI_data.ipynb
-    THis is used internally and just for the invoice reading (energir) functions
-    """
-    # print(df.dtypes)
+    """Normalize invoice amounts and units without losing existing numeric cells."""
     df = df.copy()
-    
-    for col in [col for col in df.columns if df[col].dtypes == object]:
-        df.loc[:, col] = df[col].str.replace(' ', '')
-        df.loc[:, col] = df[col].str.replace(',', '.')
-        df.loc[:, col] = df[col].str.replace('Réelle', '')
-
-        for symbol in ['%', r"\$", '¢', "°C"]:
-            if df[col].str.contains(symbol).any():
-                # print(f"{symbol} {col}")
-                # print(df[col].str.contains(symbol, regex=True))
-                df.loc[:, col] = df[col].str.replace(symbol, '', regex=True)
-                new_col = col+" {}".format(symbol.replace(r'\\', ''))
-                df.rename(columns={col:new_col}, inplace=True)
-                col = new_col
-                # print(col)
-        # print(df.columns)
-        # print(df[col])
+    labels = {}
+    for col in df.select_dtypes(include=['object', 'string']):
+        values = df[col].replace({r'\s+|Réelle': '', ',': '.'}, regex=True)
+        for symbol in ('%', '$', '¢', '°C'):
+            if any(isinstance(value, str) and symbol in value for value in values):
+                values = values.replace(re.escape(symbol), '', regex=True)
+                if symbol not in str(col):
+                    labels[col] = f"{labels.get(col, col)} {symbol}"
         try:
-            df[col] = pd.to_numeric(df[col], )
-        except:
-            pass
-    return df
+            df[col] = pd.to_numeric(values)
+        except (TypeError, ValueError):
+            df[col] = values
+    return df.rename(columns=labels)
+
+
+def _bill_identifier(value):
+    return int(''.join(value.split()) if isinstance(value, str) else value)
+
 
 def get_table_gaz(file_name, resample=False):
-    """Undocumented
-    Source: C:/Users/LucaLafontaine/AKONOVIA/EMO - Documents/002-ALCOVI/22-673 VSL - Ajustement Lufa/1-Intrant/Factures/Énergir/read_JCI_data.ipynb
-    Untested in this environment. Want to se if having it here will make development faster
-    """
+    """Read a gas bill, optionally prorating volume and cost over inclusive dates."""
     doc = pymupdf.open(file_name)
     number_pages = doc.page_count
     for i in range(number_pages):
@@ -270,9 +222,9 @@ def get_table_gaz(file_name, resample=False):
             bottom = meter_location[3]+40
             right = meter_location[2]+20
             meter_number_list = tabula.read_pdf(file_name, lattice=False,stream = True,  pages=i+1, area=(top, left, bottom, right))
-            meter_number = int(meter_number_list[0].iloc[0,0].replace(' ', ''))
+            meter_number = _bill_identifier(meter_number_list[0].iloc[0, 0])
         else: 
-            warnings.warn("No meter was found for the file:\n {file_name}\nContinuing with meter number: 0")
+            warnings.warn(f"No meter was found for the file:\n {file_name}\nContinuing with meter number: 0")
             meter_number = 0
 
         ## Find Invoice number so that the invoices can be sorted
@@ -286,9 +238,9 @@ def get_table_gaz(file_name, resample=False):
             right = invoice_location[2]+100
             invoice_number_list = tabula.read_pdf(file_name, lattice=False,stream = True,  pages=i+1, area=(top, left, bottom, right))
             invoice_number_df = invoice_number_list[0]
-            invoice_number = int(invoice_number_df.columns[1].replace(' ', '')) # We're taking the second header name... i don't love this
+            invoice_number = _bill_identifier(invoice_number_df.columns[1])
         else: 
-            warnings.warn("No invoice number was found for the file:\n {file_name}\nContinuing with invoice number: 0")
+            warnings.warn(f"No invoice number was found for the file:\n {file_name}\nContinuing with invoice number: 0")
             invoice_number = 0
     
         tables_historique = page.search_for("Historique de consommation")
@@ -322,31 +274,24 @@ def get_table_gaz(file_name, resample=False):
             table['Fin'] = table.apply(lambda x: (' ').join(x["au"].split(' ')[:3]), axis=1).astype('unicode')
             table['Fin'] = pd.to_datetime(table['Fin'].apply(lambda x: two_letter_month_to_number(x)), format='%d %m %Y')
 
-            table['Volume (m3)'] = table['Volume (m3)'].str.replace(r"[A-Z\s]", "", regex=True).astype("float")
+            table['Volume (m3)'] = table['Volume (m3)'].replace(r"Réelle|[A-Z]", "", regex=True)
             table = standardize_num_format(table)
-            table = table.drop(['Période du', "au", ], axis=1)
-            table.index = table['Début']
-            
-            table = table.loc[:, ["Fin", "Volume (m3)", "Montant* ($)"]] 
+            table = table[['Début', 'Fin', 'Volume (m3)', 'Montant* ($)']]
+            if resample:
+                table = resample_irregular_monthly_events(
+                    table, start_col='Début', end_col='Fin', day_col='Jours'
+                ).rename_axis(None)
+            else:
+                table = table.set_index('Début')
 
             table['invoice_number'] = invoice_number
             table['meter_number'] = meter_number
-        
-            if resample:
-                tableResampled = table.reset_index()
-                tableResampled = pd.concat([tableResampled.set_index('Début'), tableResampled.set_index('Fin')]).drop(["Début", "Fin"], axis=1)
-                tableResampled = tableResampled.resample("D").mean().ffill()
-                tableResampled['Jours'] = 1
-                tableResampled = selectiveResample(tableResampled, 'MS', tableResampled.columns.drop("Jours"), "Jours") 
-
-                return tableResampled
-            else:
-                return table
+            return table
         
 def get_table_tarif_M(file_name, resample=False):
-    """Undocumented
-    Source: C:/Users/LucaLafontaine/AKONOVIA/EMO - Documents/002-ALCOVI/22-673 VSL - Ajustement Lufa/1-Intrant/Factures/Énergir/read_JCI_data.ipynb
-    Untested in this environment. Want to se if having it here will make development faster
+    """Read a tariff M bill, optionally prorating kWh and cost over inclusive dates.
+
+    Demand and averages are available on the original bills, not monthly totals.
     """
     doc = pymupdf.open(file_name)
     number_pages = doc.page_count
@@ -365,9 +310,9 @@ def get_table_tarif_M(file_name, resample=False):
             right = meter_location[2]+33
             meter_number_list = tabula.read_pdf(file_name, lattice=False,stream = True,  pages=i+1, area=(top, left, bottom, right))
             meter_number_df = meter_number_list[0]
-            meter_number = int(meter_number_df.iloc[0,0].replace(' ', ''))
+            meter_number = _bill_identifier(meter_number_df.iloc[0, 0])
         else: 
-            warnings.warn("No meter was found for the file:\n {file_name}\nContinuing with meter number: 0")
+            warnings.warn(f"No meter was found for the file:\n {file_name}\nContinuing with meter number: 0")
             meter_number = 0
 
         ## Find Invoice number so that the invoices can be sorted
@@ -382,9 +327,9 @@ def get_table_tarif_M(file_name, resample=False):
             right = invoice_location[2]+33
             invoice_number_list = tabula.read_pdf(file_name, lattice=False,stream = True,  pages=i+1, area=(top, left, bottom, right))
             invoice_number_df = invoice_number_list[0]
-            invoice_number = int(invoice_number_df.iloc[0,0].replace(' ', ''))
+            invoice_number = _bill_identifier(invoice_number_df.iloc[0, 0])
         else: 
-            warnings.warn("No invoice number was found for the file:\n {file_name}\nContinuing with invoice number: 0")
+            warnings.warn(f"No invoice number was found for the file:\n {file_name}\nContinuing with invoice number: 0")
             invoice_number = 0
     
         tables_historique = page.search_for("HISTORIQUE DE LA CONSOMMATION D’ÉLECTRICITÉ")
@@ -413,33 +358,24 @@ def get_table_tarif_M(file_name, resample=False):
             table = tabula.read_pdf(file_name, lattice=False,stream = True,  pages=i+1,area=(top, left, bottom, right))[0].fillna("")
             table.columns = header
 
-            table['Début'] = table.apply(lambda x: (' ').join(x["Du"].split(' ')[:3]), axis=1).astype('unicode')
-            table['Fin'] = table.apply(lambda x: (' ').join(x["Au"].split(' ')[:3]), axis=1).astype('unicode')
-            table = standardize_num_format(table, )
-            table.index = table['Début']
-            
-            table = table.loc[:, [
-                "Fin", 'kWh', 'Moyenne (kWh/j)',
-                'Puissance facturée (kW)', 'Temp. ext. moyenne °C','Montant (taxes comprises) $'
-                ]
-            ]
+            # Parse before amount cleanup can turn a spaced date into an integer.
+            for source, target in [('Du', 'Début'), ('Au', 'Fin')]:
+                dates = table[source].astype('string').str.split().str[:3].str.join(' ')
+                table[target] = pd.to_datetime(dates, format='mixed')
+            table = standardize_num_format(table)
+            if resample:
+                table = resample_irregular_monthly_events(
+                    table[['Début', 'Fin', 'kWh', 'Montant (taxes comprises) $']],
+                    start_col='Début', end_col='Fin', day_col='Jours'
+                ).rename_axis('Timestamp')
+            else:
+                table = table.set_index('Début')[[
+                    'Fin', 'kWh', 'Moyenne (kWh/j)', 'Puissance facturée (kW)',
+                    'Temp. ext. moyenne °C', 'Montant (taxes comprises) $'
+                ]]
             table['invoice_number'] = invoice_number
             table['meter_number'] = meter_number
-
-            if resample:
-                tableResampled = table.reset_index()
-
-                tableResampled = pd.concat([tableResampled.set_index('Début'), tableResampled.set_index('Fin')]).drop(["Début", "Fin"], axis=1)
-                tableResampled.index = pd.to_datetime(tableResampled.index)
-                tableResampled.index.name = 'Timestamp'
-
-                tableResampled = tableResampled.resample("D").mean().ffill()
-                tableResampled['Jours'] = 1
-                tableResampled = selectiveResample(tableResampled, 'MS', tableResampled.columns.drop("Jours"), "Jours") 
-
-                return tableResampled
-            else:
-                return table
+            return table
             
 def clean_tableau_des_factures_file(file, facture_type_col = 'Fournisseur', time_cols = ['De', 'À'], format="%d/%m/%Y %H:%M:%S", verbose=False):
     """
@@ -454,7 +390,7 @@ def clean_tableau_des_factures_file(file, facture_type_col = 'Fournisseur', time
     
     df = pd.read_excel(file)
     for col in time_cols:
-        df[col] = pd.to_datetime(df[col], format=format)
+        df[col] = pd.to_datetime(df[col], format=format, dayfirst=format is None)
 
     for bill_type in df[facture_type_col].unique():
         df_bill = df.loc[df[facture_type_col] == bill_type, :]
@@ -463,7 +399,7 @@ def clean_tableau_des_factures_file(file, facture_type_col = 'Fournisseur', time
         with pd.ExcelWriter(file, mode='a', engine='openpyxl', if_sheet_exists='replace') as writer:
             df_bill.to_excel(writer, sheet_name=str(bill_type))
         
-        formatData(file, bill_type)
+        formatData(file, str(bill_type))
 
     if verbose:
         print('Done')
@@ -476,32 +412,31 @@ def create_sheets_for_each_energy_type(file, facture_type_col="Fournisseur", res
 
     file: name of the excel file
     facture_type_col: Name of the column containing the energy types. "Fournisseur" for JOOL and something else for Kelvin that I forget
-    resample: Make additional resampled sheets
-
-    reutrns nothing
+    resample: Add monthly consumption and cost sheets, excluding the end date
+        for all suppliers. Demand stays on the original billing periods.
+    format: Optional date format. Dates are day-first by default.
     """
 
     bill_types = clean_tableau_des_factures_file(file, facture_type_col=facture_type_col, format=format)
+    if not resample:
+        return
 
     for bill_type in bill_types:
-        df = pd.read_excel(file, sheet_name=bill_type)
-        df = df.pivot_table(columns="# Compteur", index=['De', "À"], values=["Consommation", "Coût Hors Taxe", "Puissance Facturée"])
-
-        df = df.reset_index()
-        df.columns = df.columns.to_flat_index()
-        df.columns = ["-".join(col).strip("-") for col in df.columns]
-
-        if resample:
-            if bill_type == "Énergir":
-                event_dates_inclusive=False
-            else:
-                event_dates_inclusive=False
-
-            print(f'fournisseur:{bill_type}, event_dates_inclusive = {event_dates_inclusive}')
-            dfR = resample_irregular_monthly_events(df, event_dates_inclusive=event_dates_inclusive)
-            
-            with pd.ExcelWriter(file, mode='a', engine='openpyxl', if_sheet_exists="replace") as writer:
-                df.to_excel(writer, sheet_name=bill_type,)
-                if resample: 
-                    dfR.to_excel(writer, sheet_name=bill_type+"- resampled", )
-        del df, dfR
+        sheet = str(bill_type)
+        df = pd.read_excel(file, sheet_name=sheet)
+        aggregations = {'Consommation': 'sum', 'Coût Hors Taxe': 'sum'}
+        if 'Puissance Facturée' in df:
+            aggregations['Puissance Facturée'] = 'mean'
+        # Parse only measures, not dates or meter identifiers. Keep the original headers.
+        measures = list(aggregations)
+        normalized = standardize_num_format(df[measures])
+        df[measures] = normalized.apply(pd.to_numeric)
+        df = df.pivot_table(columns='# Compteur', index=['De', 'À'], aggfunc=aggregations)
+        additive = df.columns.get_level_values(0).isin(["Consommation", "Coût Hors Taxe"])
+        df.columns = [f"{quantity}-{meter}" for quantity, meter in df.columns]
+        monthly = resample_irregular_monthly_events(
+            df.loc[:, additive].reset_index(), event_dates_inclusive=False
+        )
+        with pd.ExcelWriter(file, mode='a', engine='openpyxl', if_sheet_exists="replace") as writer:
+            df.reset_index().to_excel(writer, sheet_name=sheet)
+            monthly.to_excel(writer, sheet_name=sheet + "- resampled")

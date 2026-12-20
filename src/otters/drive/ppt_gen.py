@@ -1,28 +1,31 @@
-import win32com.client as win32
 from datetime import date
-from dateutil.relativedelta import relativedelta, MO, SU
+from pathlib import PureWindowsPath
+import sys
+
+from dateutil.relativedelta import relativedelta, SU
+
+
 class PPTGen():
     def __init__(self, parent):
+        if sys.platform != 'win32':
+            raise OSError('PowerPoint automation requires Windows and Microsoft PowerPoint')
+        import win32com.client as win32
+
         self.parent = parent
         pptApp = win32.gencache.EnsureDispatch('PowerPoint.Application')
         pptApp.Visible = True
         self.ppt = pptApp.Presentations.Add()
-        
-
-        # Slides should be a class
+        self.blank_layout = win32.constants.ppLayoutBlank
         self.slideCtr = 0
 
     def addSlide(self):
         
         self.slideCtr = self.slideCtr + 1
-        slide = self.ppt.Slides.Add(self.ppt.Slides.Count + 1, win32.constants.ppLayoutBlank)
+        slide = self.ppt.Slides.Add(self.ppt.Slides.Count + 1, self.blank_layout)
         return slide
     
     def savePPT(self, pptTitle):
-
-        # Microsoft doesn't support forwards slashes lol
-        pptTitle = pptTitle.replace('/', r'\\')
-        self.ppt.SaveAs(pptTitle)
+        self.ppt.SaveAs(str(PureWindowsPath(pptTitle)))
 
     
     def ExPSStyleName(self):

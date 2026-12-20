@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta
 from sqlite3 import Error
-import collections
+
 import pandas as pd
 import requests
-import json
-from datetime import datetime, timedelta
 
 def create_db(db_file: str) -> None:
     """
@@ -40,141 +42,65 @@ def create_conn(db_file: str) -> sqlite3.Connection:
     **Returns:**  
     > **SQLite Connection**
     """
-    try:
-        conn = sqlite3.connect(db_file)
-        return conn
-    except Error as e:
-        print(e)
-
-    return conn
+    return sqlite3.connect(db_file)
 
 def upsert(conn: sqlite3.Connection, table_name: str, df: pd.DataFrame, primary_key: list | str='id', PK_type: str='INTEGER', verbose: bool = False) -> None:
+    """Insert rows, updating supplied columns on a single or composite key conflict.
+
+    Missing tables and columns are created with inferred types. An empty batch
+    leaves the database untouched. Existing primary keys are not changed.
     """
-    Uploads data into a new or existing SQL table.  
-    If data exists it won't replace it, and if data doesn't exist it will inject it in.  
-    Can create new columns, but not new Foreign or Primary Keys
+    if df.empty:
+        return
 
-    **Parameters:**
-    > **conn:** *SQLite Connection, required*  
-    >> The connection to the SQLite db  
+    def quote(name):
+        return '"' + str(name).replace('"', '""') + '"'
 
-    > **table_name:** *string, required*  
-    >> Name of the new/existing table. 
+    keys = [primary_key] if isinstance(primary_key, str) else primary_key
+    if not keys or not set(keys).issubset(df.columns):
+        raise ValueError('The primary key must be present in the input columns')
+    table = quote(table_name)
+    columns = [quote(col) for col in df.columns]
+    conflict = ', '.join(map(quote, keys))
+    sql = (f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)}) "
+           f"ON CONFLICT ({conflict}) DO UPDATE SET " + ', '.join(f'{c}=excluded.{c}' for c in columns))
 
-    > **df:** *DataFrame, required*
-    >> pd.DataFrame containing all data to be loaded. Must contain the primary key somewhere, idk if it has to be in the beginning 
+    def insert_rows(_table, cursor, _keys, rows):
+        return cursor.executemany(sql, rows).rowcount
 
-    > **primary_key:** *String, default: `'id'`*
-    >> primary key of the SQL table. pretty sure this is required cause the funcion will break otherwise. 
-    Not sure if this should be changed.
-
-    > **PK_type:** *String or List, default: `'INTEGER'`*
-    >> Pass in the primary key(s), which can be a string or multi-column list
-
-    **Returns:** 
-    > **None**
-    """
-
-    # The primary key needs to be either a string OR a list, so we have to force it to a list here.
-    if type(primary_key) is str:
-        PKs = [primary_key]
-    else:
-        PKs = primary_key
-    # PKs = [f'"{key}"' for key in PKs]
-
-    cur = conn.cursor()
-    pragma = pd.read_sql_query(f"PRAGMA table_info({table_name})", conn)
-
-    if verbose:
-        print("pragma:")
-        print(pragma)
-    
-    # Create the table with to_sql if it doesn't exist
-    if pragma.empty:
-        sql = pd.io.sql.get_schema(df, table_name, keys=primary_key)
-        cur.execute(sql)
-        print(f'There was no table named {table_name}. One was created')
-        pragma = pd.read_sql_query(f"PRAGMA table_info({table_name})", conn)
-    
-    # Create the temp transfer table
-    cur.execute("DROP TABLE IF EXISTS transfer_tbl;")
-    sql = pd.io.sql.get_schema(df, 'transfer_tbl', keys=primary_key)
-    cur.execute(sql)
-    df.to_sql('transfer_tbl', conn, if_exists='replace', index=False)
-    transfer_pragma = pd.read_sql_query(f"PRAGMA table_info(transfer_tbl)", conn)
-    if verbose:
-        print(f'transfer pragma:\n {transfer_pragma}')
-
-    # Add new columns if they don't exist
-    # keep in mind you can't add new primary key columns! Use add_primary_key()
-    new_cols = [col for col in transfer_pragma.name if col.lower() not in list(pragma.name.str.lower())]
-    for col in new_cols:
-        sql = f"""
-            ALTER TABLE {table_name}
-            ADD "{col}" {transfer_pragma.loc[transfer_pragma.name == col, 'type'].item()};
-        """
-        cur.execute(sql)
-
-    for _, row in df.iterrows():
-        row_dict = row.to_dict()
-
-        # Cols and vals are set in different places, it make sense to separate them
-        columns = list(row_dict.keys())
-        values = list(row_dict.values())
-
-    # Need to add the double quotes back to the columns to keep them separate in sql queries
-    PKs = [f'"{key}"' for key in PKs]
-    sql = f"""
-        INSERT INTO {table_name}({', '.join([f'"{col}"' for col in columns])})
-        SELECT {', '.join([f'"{col}"' for col in columns])}
-        FROM transfer_tbl
-        WHERE true
-        ON CONFLICT({', '.join(PKs)})
-        DO UPDATE SET
-        {', '.join([f'"{col}"=excluded."{col}"' for col in columns])}"""
-    if verbose:
-        print(sql)
-    print(sql)
-    cur.execute(sql)
-
-    # Drop the transfer table once we're done with it
-    cur.execute("DROP TABLE IF EXISTS transfer_tbl;")
-    # I'm like pretty sure you can commit all this at the end. There were no issues in testing. I'm guessing it's also faster.
-    conn.commit()
-    return
+    types = {'integer': 'INTEGER', 'boolean': 'INTEGER', 'floating': 'REAL',
+             'mixed-integer-float': 'REAL', 'date': 'DATE', 'time': 'TIME',
+             'datetime': 'TIMESTAMP', 'datetime64': 'TIMESTAMP', 'timedelta64': 'INTEGER'}
+    with conn:
+        if not conn.in_transaction:
+            conn.execute('BEGIN')  # Include schema changes in the batch rollback.
+        existing = {row[1].lower() for row in conn.execute(f'PRAGMA table_info({table})')}
+        definitions = []
+        for col in df.columns:
+            if str(col).lower() not in existing:
+                dtype = types.get(pd.api.types.infer_dtype(df[col]), 'TEXT')
+                definitions.append(f'{quote(col)} {dtype}')
+        if not existing:
+            conn.execute(f"CREATE TABLE {table} ({', '.join(definitions)}, PRIMARY KEY ({conflict}))")
+        else:
+            for definition in definitions:
+                conn.execute(f'ALTER TABLE {table} ADD COLUMN {definition}')
+        if verbose:
+            print(sql)
+        # Let pandas adapt nulls and datetimes, but write directly to the destination.
+        df.to_sql(table_name, conn, if_exists='append', index=False, method=insert_rows)
 
 def load(conn: sqlite3.Connection, table_name: str, df: pd.DataFrame) -> None:
-    """
-    Dumly loads a DataFrame into a new or existing table.  
-    If it loads into an existing table it will append to the table.  
-    If a datetime column is found in the DataFrame it will turn tha into a SQL-readable timestamp and make it the index
-    Never mind the fact that SQL has a time format and I just didn't know that when I wrote this 
-    This func is definitely useful because upsert takes a long time
-
-    **Parameters:**
-    > **conn:** *SQLite Connection, required*  
-    >> The connection to the SQLite db  
-
-    > **table_name:** *string, required*  
-    >> Name of the new/existing table  
-
-    > **df:** *DataFrame, required*
-    >> Pandas DataFrame containing all data to be loaded. Must contain the primary key somewhere, idk if it has to be in the beginning  
-
-    **Returns:** 
-    > **None**
-    """
-    df = df.copy()
-    df.columns = ["_".join(col.split(" ")) for col in df.columns]
-              
+    """Append readings with a single copy of the index, excluding generated row numbers."""
+    generated = isinstance(df.index, pd.RangeIndex) and df.index.name is None
+    repeated = (isinstance(df.index, pd.DatetimeIndex) and df.index.name in df.columns
+                and df.index.equals(pd.Index(df[df.index.name])))
+    df = df.reset_index(drop=generated or repeated)
+    df.columns = [str(col).replace(' ', '_') for col in df.columns]
     for col in df.columns:
-        if df[col].dtype == 'datetime64[ns]':
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
             df[col] = ts2str(df[col])
-        # elif df[col].dtype == 'floa
-        
-    df.reset_index(inplace=True)
-    df.to_sql(table_name, conn, if_exists='append', index=True)
-    return
+    df.to_sql(table_name, conn, if_exists='append', index=False)
     
 def ts2str(col: pd.Series) -> pd.Series:
     """
@@ -188,13 +114,14 @@ def ts2str(col: pd.Series) -> pd.Series:
     **Returns:**  
     > **pd.Series**
     """
-    col = col.dt.strftime("%Y-%m-%d %H-%M")
-    return col
+    if col.dt.tz is not None:
+        col = col.dt.tz_convert('UTC')
+    return col.dt.strftime("%Y-%m-%d %H:%M:%S")
 
-def getNasaWeather(plant: str = '', dates: list = [datetime.today()-timedelta(days=365), datetime.today()], 
-                   params=['T2M', 'RH2M'], type='Daily', units='C', 
-                   db_loc="Z:\Data Governance\Databases\leidos_meta.db", coords=[]) -> pd.DataFrame:
-    """
+def getNasaWeather(plant: str = '', dates: list = None,
+                   params=('T2M', 'RH2M'), type='Daily', units='C',
+                   db_loc=r"Z:\Data Governance\Databases\leidos_meta.db", coords=None) -> pd.DataFrame:
+    r"""
     Get the weather at a given plant from Nasa.  
     Assumes said plant is in the db.  
 
@@ -225,21 +152,16 @@ def getNasaWeather(plant: str = '', dates: list = [datetime.today()-timedelta(da
     > **pd.DataFrame**
     """
 
-    query = f"""
-    SELECT plant, latitude, longitude
-    FROM plants;
-    """
-
-    if not coords:
-        conn = create_conn(db_loc)
-        df = pd.read_sql(query, conn)
-        df = df.loc[df['plant'] == plant, :].set_index('plant', drop=True)
-
-        lat = df.loc[df.index == plant, 'latitude'][0]
-        long = df.loc[df.index == plant, 'longitude'][0]
-    else:
-        lat = coords[0]
-        long = coords[1]
+    if dates is None:
+        today = datetime.today()
+        dates = [today - timedelta(days=365), today]
+    if coords is None or len(coords) == 0:
+        with closing(create_conn(db_loc)) as conn:
+            coords = conn.execute('SELECT latitude, longitude FROM plants WHERE plant = ?',
+                                  (plant,)).fetchone()
+        if coords is None:
+            raise ValueError(f'Unknown plant: {plant}')
+    lat, long = coords
 
     requestURL = f"""
     https://power.larc.nasa.gov/api/temporal/{type.lower()}/point?
@@ -250,13 +172,9 @@ def getNasaWeather(plant: str = '', dates: list = [datetime.today()-timedelta(da
     """.replace('\n', '').replace(' ', '')
     
     response = requests.get(url=requestURL, verify=True, timeout=30.00)
-    if response.status_code == 404:
-        raise Exception("404 error, the passed url was prolly not valid")
-    # return response
-    content = json.loads(response.content.decode('utf-8'))
-    print(content)
-
-    dfWeather = pd.DataFrame(content['properties']['parameter'])
+    response.raise_for_status()
+    dfWeather = pd.DataFrame(response.json()['properties']['parameter'])
+    dfWeather = dfWeather.mask(dfWeather == -999)
     if type.lower() == 'daily':
         dfWeather.index = pd.to_datetime(dfWeather.index)
     elif type.lower() == 'hourly':
@@ -264,13 +182,11 @@ def getNasaWeather(plant: str = '', dates: list = [datetime.today()-timedelta(da
 
     dfWeather.index.name = 'Timestamp'
 
-    if units.lower() =='f':
-        dfWeather['Temp (F)'] = dfWeather['T2M']*9/5+32
-    else:
-        dfWeather['Temp (C)'] = dfWeather['T2M']
-
-    dfWeather.drop('T2M', axis=1, inplace=True)
-
-    dfWeather[dfWeather == -999] = 0
+    if 'T2M' in dfWeather:
+        temperature = dfWeather.pop('T2M')
+        if units.lower() == 'f':
+            dfWeather['Temp (F)'] = temperature * 9 / 5 + 32
+        else:
+            dfWeather['Temp (C)'] = temperature
 
     return dfWeather

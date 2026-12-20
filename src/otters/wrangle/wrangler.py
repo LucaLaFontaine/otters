@@ -1,5 +1,33 @@
+from collections import deque
+
 import pandas as pd
-import numpy as np
+
+
+def _collect_children(ref, lookup, recursive, connections):
+    """Traverse the same JOOL hierarchy whether the source is a frame or a database."""
+    if connections is None:
+        connections = {}
+    children = connections.setdefault('children', [])
+    visited = {ref, *children}
+    pending = deque([ref])
+    while pending:
+        for child in lookup(pending.popleft()):
+            if pd.notna(child) and child not in visited:
+                visited.add(child)
+                children.append(child)
+                if recursive:
+                    pending.append(child)
+    return connections
+
+
+def resample_jool_data(df, period='15min'):
+    """Use peak status on ETAT channels and mean values on the remaining channels."""
+    if df.empty:
+        return df
+    status = [col for col in df if 'ETAT' in col]
+    readings = [col for col in df if col not in status]
+    return pd.concat([df[status].resample(period).max(), df[readings].resample(period).mean()], axis=1)
+
 
 def gapAndIsland(dfCol):
     """
@@ -15,35 +43,26 @@ def gapAndIsland(dfCol):
     **Returns:**  
     > **Series**
     """
-    return np.split(dfCol.squeeze(), np.where(np.diff(dfCol.squeeze()) != 0)[0]+1)
+    if isinstance(dfCol, pd.DataFrame):
+        dfCol = dfCol.squeeze(axis='columns')
+    islands = dfCol.ne(dfCol.shift()).fillna(True).cumsum()
+    return [group for _, group in dfCol.groupby(islands)]
 
 def mergeCloseEvents(events, mergeWithinHours=12, i=1):
-    """
-    Merges events that are close so we don't get bunches of events. Not entirely necessary but it makes it cleaner. 
-    Recursive function, so it takes each event and calculates if it's within "mergeWithinHours" (in hours) of the last event. 
-    If so it adds this event to the last event and deletes this event.
-    returns the new list of events
-    """
-    if i >= len(events):
-        return events
-    
-    eventStart = events[i][0]
-    eventEnd = events[i][-1]
-    lastEventEnd = events[i-1][-1]
-
-    if ((eventStart-lastEventEnd).total_seconds()/3600)<=mergeWithinHours:
-        events[i-1][-1] = events[i][-1]
-        events.pop(i)
-        events = mergeCloseEvents(events, i = i)
-        
-    else:
-        mergeCloseEvents(events, i=i+1)
+    """Merge adjacent, chronologically ordered events in place using the same threshold throughout."""
+    threshold = pd.Timedelta(hours=mergeWithinHours)
+    while i < len(events):
+        if events[i][0] - events[i - 1][-1] <= threshold:
+            events[i - 1][-1] = max(events[i - 1][-1], events[i][-1])
+            events.pop(i)
+        else:
+            i += 1
     return events
 
 def merge_dfs(dfs):
     """
     Merge 2 or more dfs where you have some overlapping data.  
-    Keeps the values randomly as far as I can tell, though it drops nan values
+    Keep the first nonmissing value per timestamp and column in input order.
 
     **Parameters:**  
     > **dfs: *list of DataFrames/Series, Required***  
@@ -52,58 +71,13 @@ def merge_dfs(dfs):
     **Returns:**  
     > **Merged DataFrame**  
     """
-    # Create the set of all columns in the list of dataframes
-    allCols = []
-    [allCols.extend(list(df.columns)) for df in dfs]
-    allCols = list(set(allCols))
-
-    # dfMerged = pd.DataFrame()
-    mergedCols = []
-
-    # for each column in allCols find the dfs with that columns and append them, sort the index (there are dupes)
-    # then keep the first index. This will leave out the nans that sink to the bottom.
-    # append each column to a list to concat into a df 
-    for col in allCols:
-        mergedCol = pd.concat([df[col] for df in dfs if col in df.columns], ).sort_values()
-        mergedCols.append(mergedCol[~mergedCol.index.duplicated(keep="first")])
-
-    dfMerged = pd.concat(mergedCols, axis=1)
-    return dfMerged   
+    rows = pd.concat([df.to_frame() if isinstance(df, pd.Series) else df for df in dfs])
+    return rows.groupby(level=list(range(rows.index.nlevels)), dropna=False).first()
 
 def merge_df_cols(df):
-    """I haven't had the opportunity to test it but I'm reasonably condifent tyhis is the one df version of `merge_dfs` and should just be integrated with that"""
-    # Takes the df and lines up all the same column one of top of each other. 
-    # makes a second index with the count of like which instance of the column it is. 
-        # is this the first instance of the column? the second? etc.
-        # This means the index is now technically unique
-    dfStack = (
-        df.set_axis(
-            pd.MultiIndex.from_arrays([
-                df.columns,
-                df.groupby(level=0, axis=1).cumcount()
-            ]), 
-            axis=1,
-        )
-        .stack(level=1)
-    )
-
-    # You'd think we could just sort index and drop the dupes but this will cause us to lose data. 
-        # The columns aren't eindividually sorted with nulls first or last
-    # So here we split the df by instance number. we can then update one instance into another in the next step. 
-    dfInstances = []
-    for i in range(0, dfStack.index.get_level_values(1).max()+1):
-        dfInstances.append(dfStack.loc[dfStack.index.get_level_values(1) == i, :].droplevel(1))
-
-    # combine_first essentially updates a df with another df, keeping actual values in favour of nulls
-    # So here we just repeatedly update the new df (dfMerged) with each successive instance, keeping values in place of nulls. 
-    # Keep in mind that this will keep later instances over newer ones. I think this is a good approach
-        # This can be reversed by updating the instance wityh the merged instead. 
-    # This will probably treat 0s as real values and not replace them which I don't love. 
-    dfMerged = pd.DataFrame()
-    for dfInstance in dfInstances:
-        dfMerged = dfMerged.combine_first(dfInstance)
-
-    return dfMerged
+    """Coalesce duplicate columns from left to right, preserving zeros."""
+    levels = list(range(df.columns.nlevels))
+    return df.T.groupby(level=levels, sort=False, dropna=False).first().T.infer_objects()
 
 def compare_lists(strings, patterns):
     """
@@ -135,10 +109,8 @@ def find_strs(S):
     **Returns:**  
     > **list**  
     """
-    num_mask = pd.to_numeric(S, errors='coerce').isnull()
-    if num_mask.sum() > 0:
-        # return num_mask.loc[num_mask == True]
-        return list(S[num_mask == True].unique())
+    mask = S.notna() & pd.to_numeric(S, errors='coerce').isna()
+    return list(S[mask].unique())
     
 def two_letter_month_to_number(date):
     """Undocumented  
@@ -222,4 +194,4 @@ def multiply_by_suffix(df, suffix1="_MODULATION", suffix2="_ETAT", suffix_new="_
                 new_col = f"{base}{suffix_new}"
                 df[new_col] = df[col] * df[match]
 
-    return df 
+    return df
