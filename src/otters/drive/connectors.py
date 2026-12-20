@@ -37,8 +37,8 @@ class JoolConnector:
         Returns
         -------
         Dict
-            |challenge : The code challenge   
-            |verifier : The code verifier
+            challenge : The code challenge
+            verifier : The code verifier
         """
 
         code_verifier = base64.urlsafe_b64encode(os.urandom(40)).decode('utf-8')

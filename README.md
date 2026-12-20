@@ -1,7 +1,9 @@
 ### How to generate docs:
 
-`pdoc -t "dark mode" src/otters -o ./pdocs`  
-I've replaced this with sphinx but i haven't actually configured anything
+1. `pip install -r docs/requirements.txt`
+2. From the `docs/` folder: `make html` (Windows: `make.bat html`)
+
+The site is generated at `docs/_build/html/index.html` — full instructions and troubleshooting are in the docs themselves (*Generating the Docs*)
 
 ### How to update the package:
 
@@ -31,4 +33,4 @@ Version tags follow `vMAJOR.MINOR.PATCH` (PEP 440); for pre-releases use e.g. `0
 ### Reading PDFs
 If you use any of the functions that read PDFs you will need tabula (the package downloads itself), which runs on java. This means you also need [java](https://www.java.com/en/download/manual.jsp) on your computer which we cannot download for you easily.  
 
-Barring that you can follow the official instructions [here](!https://tabula-py.readthedocs.io/en/latest/getting_started.html) to get tabula working.
+Barring that you can follow the official instructions [here](https://tabula-py.readthedocs.io/en/latest/getting_started.html) to get tabula working.

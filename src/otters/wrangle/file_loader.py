@@ -45,7 +45,7 @@ def import_config(config_folder='', recursive=True):
     >> Returns all files in dir and sub-dirs if `True`. Only files in root dir if `False`.
 
     **Returns:**  
-    > **dict*
+    > **dict**
     """
 
     # Hnadle relative or abs path

@@ -27,5 +27,3 @@ __all__ = [
     "str2dt",
     "formatData",
 ]
-
-__pdoc__ = {}

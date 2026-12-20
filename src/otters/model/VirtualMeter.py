@@ -64,11 +64,12 @@ class VirtualMeter:
         >**list of DataFrames**
 
         Example:
-        ```
-        identifiers = [
-            {'id':'Biw Ahu * ', 'maxNum':17} 
-        ]
-        ```
+
+        .. code-block:: python
+
+            identifiers = [
+                {'id':'Biw Ahu * ', 'maxNum':17}
+            ]
         """
         df = self.df.copy()
         entities = []

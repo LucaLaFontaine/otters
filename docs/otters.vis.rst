@@ -1,5 +1,5 @@
 Visualization (Vis)
-==================
+====================
 
 Anything that visualizes data. Pretty simple
 

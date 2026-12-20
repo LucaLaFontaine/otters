@@ -1,7 +1,7 @@
 Welcome to the Otters Docs
-________________________
+__________________________
 
-*Insert executive summary iof the docs*
+Useful functions and structures for energy analysis and data handling.
 
 .. toctree::
     :maxdepth: 2
@@ -9,4 +9,6 @@ ________________________
     important_functions
     otters
     design_considerations
-
+    readme
+    changelog
+    generating_docs

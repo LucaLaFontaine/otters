@@ -1,5 +1,5 @@
 Design Considerations / FAQ
--------------------
+----------------------------
 | Due to the sort of spread out way that this library is set up, the nature of scripting work, and the fact that I am not a professional programmer, there are some decisions I make that are not self-evident and potentially not pythonic.   
 | When I make these decisions I will try and post them here. If you come across a decsion like this please complain, and it will end up here. 
 
