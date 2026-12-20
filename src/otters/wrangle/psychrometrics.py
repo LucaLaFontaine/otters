@@ -1430,6 +1430,9 @@ def CalcPsychrometricsFromTDewPoint(TDryBulb: float, TDewPoint: float, Pressure:
         Degree of saturation [unitless]
 
     """
+    if TDewPoint > TDryBulb:
+        raise ValueError("Dew point temperature is above dry bulb temperature")
+
     HumRatio = GetHumRatioFromTDewPoint(TDewPoint, Pressure)
     TWetBulb = GetTWetBulbFromHumRatio(TDryBulb, HumRatio, Pressure)
     RelHum = GetRelHumFromHumRatio(TDryBulb, HumRatio, Pressure)
@@ -1483,7 +1486,7 @@ try:
     # Utility function are excluded as they are just wrappers.
     func_list = []
     for func in list(globals().items()):
-        if isfunction(func[1]) and func[0].startswith(('Get', 'dLnPws_')) and func != 'GetUnitSystem':
+        if isfunction(func[1]) and func[0].startswith(('Get', 'dLnPws_')) and func[0] != 'GetUnitSystem':
             globals()[func[0]] = vectorize(func[1])
             func_list.append(func)
 except ImportError:

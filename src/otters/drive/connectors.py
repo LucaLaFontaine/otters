@@ -8,21 +8,45 @@ import hashlib
 import requests
 import re
 import urllib
-import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
-import numpy as np
 from bs4 import BeautifulSoup
 
 from otters.wrangle.time_tools import str2dt
+from otters.wrangle.wrangler import _collect_children, resample_jool_data
+
+
+def _reference_query(reference, start, end, config):
+    def utc_string(value):
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(config.get('timezone', 'UTC'), ambiguous='NaT', nonexistent='NaT')
+        if pd.isna(ts):
+            raise ValueError('Invalid or ambiguous local time; specify a UTC offset')
+        return ts.tz_convert('UTC').strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+    now = datetime.now(timezone.utc)
+    return {'selection': [reference], 'from': utc_string(start or now - timedelta(days=365)),
+            'to': utc_string(end or now)}
+
 
 class JoolConnector:
     def __init__(self, USER=None, PASSWORD=None, root_url="", tenant_url="", token_url="", auth_url="", config=None):
-        # self.get_bearer_auth(USER=None, PASSWORD=None, root_url="", tenant_url="", token_url="", auth_url="")
-        self.config = config
-        return
+        self.config = dict(config or {})
+        user = self.config.pop('USER', None)
+        password = self.config.pop('PASSWORD', None)
+        self._user = USER if USER is not None else user
+        self._password = PASSWORD if PASSWORD is not None else password
+        endpoints = dict(root_url=root_url, tenant_url=tenant_url, token_url=token_url, auth_url=auth_url)
+        self.config.update({k: v for k, v in endpoints.items() if v})
 
+    def _resolve_credentials(self, USER=None, PASSWORD=None):
+        username = USER if USER is not None else self._user or os.getenv('user')
+        password = PASSWORD if PASSWORD is not None else self._password or os.getenv('password')
+        if not username or not password:
+            raise ValueError("JOOL requires USER/PASSWORD or the 'user'/'password' environment settings")
+        return username, password
 
     def create_code_challenge(self) -> dict:
         """
@@ -53,48 +77,37 @@ class JoolConnector:
         return {"challenge":code_challenge, "verifier":code_verifier} 
 
     def get_bearer_auth(self, USER=None, PASSWORD=None, root_url="", tenant_url="", token_url="", auth_url="", *args, **kwargs):
-        """
-        Get a bearer authentication code from a website like JOOL  
-
-        .. admonition::  todo  
-            :class: attention
-
-            Verify that all the required variables are non-null and throw a targeted error if not.
-
-        Parameters
-        ----------
-        I really don't have time to complete this, please do it if you see this
-        
-        Returns
-        -------
-        String
-            Returns the bearer auth as I think a string
-
-        """
-
-        # Create the code challenge to verify with the server that you are the client that you say you are
+        """Authenticate through the legacy JOOL form using the configured service and client."""
+        username, password = self._resolve_credentials(USER, PASSWORD)
+        root_url = root_url or self.config.get('root_url', '')
+        tenant_url = tenant_url or self.config.get('tenant_url', '')
+        token_url = token_url or self.config.get('token_url', '')
+        auth_url = auth_url or self.config.get('auth_url', '')
+        options = {**self.config, **kwargs}
+        client_id = options.get('client_id', 'Frontend')
         code_challenge = self.create_code_challenge()
 
         # Deliver intent to connect to the site and collect the response
         data = {
-            "client_id":"Frontend",
+            "client_id": client_id,
             "redirect_uri":tenant_url,
             "response_type":"code",
-            "scope":"Web.Api.Display Web.Api.User offline_access openid",
+            "scope": options.get('scope', 'Web.Api.Display Web.Api.User offline_access openid'),
             "code_challenge": code_challenge["challenge"],
             "code_challenge_method": "S256",
             "acr_values": f"tenant:{tenant_url}",
         }
 
         r_auth = requests.get(root_url+auth_url, params=data)
-        # return r_auth
-        # use the repsonse to set the cookie, return url, verification token, and get the form button I think
-        cookie = r_auth.headers['Set-Cookie']
+        cookie = r_auth.headers.get('Set-Cookie')
+        if not cookie:
+            raise RuntimeError('JOOL login response is missing the session cookie')
         soup = BeautifulSoup(r_auth.content, features="html.parser")
-        
-        return_url = soup.find("input", {"name":"ReturnUrl"}).get('value')
+        return_url = (soup.find('input', {'name': 'ReturnUrl'}) or {}).get('value')
+        verificationToken = (soup.find('input', {'name': '__RequestVerificationToken'}) or {}).get('value')
+        if not return_url or not verificationToken:
+            raise RuntimeError('JOOL login form is missing required fields')
         return_url_encoded = requests.utils.quote(return_url, safe='')
-        verificationToken = soup.find("input", {"name":"__RequestVerificationToken"}).get('value')
 
         # Send credentials to the login form along with the return url and verification token. collect the response
         resp = requests.post(
@@ -103,28 +116,25 @@ class JoolConnector:
                 "Origin": tenant_url,
                 "Tenant": tenant_url,
                 "ReturnUrl":return_url,
-                "username": os.getenv('user'),
-                "password": os.getenv('password'),
+                "username": username,
+                "password": password,
                 "__RequestVerificationToken": verificationToken,
             }, 
             headers={"Cookie": cookie},
         )
     
-        # To get the bearer auth code you need to intercept a code that gets passed during redirect. 
-            # So you check the history for the "code" which you have to parse out of the url directly because the headers aren't decoded. we could probably decode them but this is easier
-        redirect = resp.history[-1].headers['Location']
+        redirect = resp.history[-1].headers.get('Location', '') if resp.history else ''
         query = urllib.parse.urlparse(redirect).query
         redirect_params = urllib.parse.parse_qs(query)
+        if 'code' not in redirect_params:
+            raise RuntimeError('JOOL login did not return an authorization code in the redirect')
         code = redirect_params['code'][0]
 
-        # Once you have this code you send that to the token server which exchanges codes for bearer_auth codes
-            # Parse the bearer_auth out of the response and there you go. 
-            # With this bearer_auth you can use the API as the user that collected it no questions asked.
         resp = requests.post(
             url=root_url+token_url,
             data={
                 "grant_type": "authorization_code",
-                "client_id": "Frontend",
+                "client_id": client_id,
                 "redirect_uri": tenant_url,
                 "code": code,
                 "code_verifier": code_challenge["verifier"],
@@ -132,10 +142,16 @@ class JoolConnector:
             allow_redirects=False
         )
 
-        bearer_auth = resp.json()['access_token']
+        try:
+            result = resp.json()
+        except ValueError as exc:
+            raise RuntimeError('JOOL returned an invalid token response') from exc
+        bearer_auth = result.get('access_token') if isinstance(result, dict) else None
+        if not bearer_auth:
+            raise RuntimeError('JOOL response is missing an access token')
         return bearer_auth
     
-    def data_call(self, data, bearer_auth, config, raw=False):
+    def data_call(self, data, bearer_auth, config=None, raw=False):
         """
         Makes a call to the jool system with 1 tag and a date range. 
 
@@ -146,7 +162,7 @@ class JoolConnector:
         :type bearer_auth: str, required
 
         :param config: The config for that site
-        :type config: dict, required
+        :type config: dict, optional
 
         :param raw: Set to `True` to keep all the metada for database updates. If not it will rerturn a clean version for direct analysis
         :type raw: bool, default: `False`
@@ -154,6 +170,7 @@ class JoolConnector:
         :return: DataFrame
         """
 
+        config = {**self.config, **(config or {})}
         headers = {"Authorization": f"Bearer {bearer_auth}"}
         url = config['api_url']+config['dataset']
         r = requests.post(url, json=data, headers=headers)
@@ -166,105 +183,44 @@ class JoolConnector:
         rows = content['tables'][0]['rows']
         columns = content['tables'][0]['columns']
         columns = [col['reference'] for col in columns]
-        df = pd.DataFrame().from_records(rows)
-        # return content
-
-        # If the df is empty at this point name the columns and return an empty df
+        df = pd.DataFrame.from_records(rows, columns=columns)
         if df.empty:
-            return pd.DataFrame(columns=columns)
-        df.columns = columns
-        
-        # return df
-        df['METER.REFERENCE'] = data['selection'][0]
+            return df
+        if 'METER.REFERENCE' not in df:
+            df['METER.REFERENCE'] = data['selection'][0]
 
-        df = str2dt(df, timeCol="RAWDATA.LOCAL_TIME_STAMP")
-        # Jool holds time data in the database as UTC and changes "local" time on affichage. So even though this column says its local the actual data is UTC
-        # Bref: You need to adjust the timezone to the relevant timezone
-        df.index = df.index.tz_convert(config["timezone"])
-        df.index = df.index.tz_localize(None, ambiguous='infer')
+        # JOOL's LOCAL_TIME_STAMP actually represents UTC. Keep both instants at DST fall-back.
+        df = str2dt(df, timeCol='RAWDATA.LOCAL_TIME_STAMP', utc=True, format='ISO8601')
 
         df = df.loc[:, ['RAWDATA.VALUE', 'CHANNEL.REFERENCE', 'CHANNEL.CNL_DAC_UNIT', 'METER.REFERENCE']]
 
         if raw:
             return df
         
-        df = df.pivot(columns='CHANNEL.REFERENCE', values='RAWDATA.VALUE')
-
-
-        return df
+        return df.pivot(columns='CHANNEL.REFERENCE', values='RAWDATA.VALUE')
     
     def get_all_children(self, ref, df, recursive=False, connections=None):
-        ref_col = "METER.REFERENCE"
-        child_col = "METER.PARENT_CHILD"
-        
-        if not connections:
-            connections = {}
-
-        children = df.loc[df[ref_col] == ref, child_col].unique().tolist()
-        children = filter(lambda x: x==x, children)
-        
-        connections.setdefault("children", []).extend(children)
-        
-        if recursive:
-            for child in children:
-                connections = self.get_all_children(child, df, recursive=recursive, connections=connections)
-        
-        return connections
+        children = df.groupby('METER.REFERENCE', sort=False)['METER.PARENT_CHILD'].agg(list).to_dict()
+        return _collect_children(ref, lambda parent: children.get(parent, ()), recursive, connections)
 
     def get_all_connections(self, ref, df, recursive=False, get_attachments=True, connections=None):
-        ref_col = "METER.REFERENCE"
-        attached_col = "METER.ATTACHED_SYSTEM"
-
-        connections = self.get_all_children(ref, df, recursive=False, connections=None)
-        
-        # Get the attachments at just this level
+        connections = self.get_all_children(ref, df, recursive=recursive, connections=connections)
+        attached = connections.setdefault('attached', [])
         if get_attachments:
-            attachments = df.loc[df[ref_col] == ref, attached_col].unique().tolist()
-            attachments = filter(lambda x: x==x, attachments)
-        else:
-            attachments = []
-        connections.setdefault("attached", []).extend(attachments)
-
-
-        if recursive:
-            for child in connections["children"]:
-                connections = self.get_all_children(child, df, recursive=recursive, connections=connections)
-
+            refs = df.loc[df['METER.REFERENCE'] == ref, 'METER.ATTACHED_SYSTEM'].dropna().unique()
+            attached.extend(item for item in refs if item not in attached)
         return connections
-    
-    def resample_jool_data(df, period="15min"):
-        max_cols = [col for col in df.columns if "ETAT" in col]
-        mean_cols = [col for col in df.columns if col not in max_cols]
 
-        df_max = df.loc[:, max_cols].resample(period).max()
-        df_mean = df.loc[:, mean_cols].resample(period).mean()
-
-        df = pd.concat([df_max, df_mean], axis=1)
-
-        return df
+    resample_jool_data = staticmethod(resample_jool_data)
     
     def get_reference_data(self, reference, start_date=None, end_date=None, config=None):
-
-        if not start_date:
-            start_date = datetime.now() - timedelta(years=1)
-        if not end_date: 
-            end_date = datetime.now()
-        
+        """Fetch raw readings in UTC. Per-call settings override the instance configuration."""
+        config = {**self.config, **(config or {})}
         if not config:
-            if self.config:
-                config = self.config
-            else: 
-                raise Exception("No config has been set")
-
-        data = {
-            "from": start_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"), 
-            "to": end_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"),
-            "selection" : [reference],
-        }
+            raise ValueError('No JOOL configuration has been set')
+        data = _reference_query(reference, start_date, end_date, config)
         bearer_auth = self.get_bearer_auth(**config)
-        df = self.data_call(data, bearer_auth, config, True)
-
-        return df
+        return self.data_call(data, bearer_auth, config, True)
 
 
 class JoolConnectorV2(JoolConnector):
@@ -295,14 +251,7 @@ class JoolConnectorV2(JoolConnector):
         self._access_token = None
         self._token_expiry = None
         self.refresh_token = None
-
-    def _resolve_credentials(self, USER=None, PASSWORD=None):
-        """Return (username, password), preferring explicit args over env vars."""
-        username = USER if USER is not None else os.getenv('user')
-        password = PASSWORD if PASSWORD is not None else os.getenv('password')
-        if not username or not password:
-            raise ValueError("JoolConnectorV2 requires credentials: pass USER/PASSWORD or set 'user'/'password' env vars.")
-        return username, password
+        self._auth_context = None
 
     def _store_tokens(self, token_response):
         """Cache access token, refresh token, and expiry from a token-endpoint JSON response."""
@@ -320,16 +269,21 @@ class JoolConnectorV2(JoolConnector):
             and datetime.now() < self._token_expiry - timedelta(seconds=60)
         )
 
-    def refresh_bearer_auth(self, root_url="", token_url="/connect/token", refresh_token=None):
+    def refresh_bearer_auth(self, root_url="", token_url="", refresh_token=None, client_id=None):
         """
         Exchange a refresh token for a new access token.
 
         :param root_url: Base URL of the IdentityServer (e.g. ``https://...api-auth...``).
-        :param token_url: Token endpoint path (default ``/connect/token``).
+        :param token_url: Token endpoint path (default ``/token``).
         :param refresh_token: A refresh token string. If omitted, uses ``self.refresh_token``.
         :return: New access token string.
         :raises RuntimeError: If no refresh token is available or the exchange fails.
         """
+        root_url = root_url or self.config.get('root_url', '')
+        token_url = token_url or self.config.get('token_url') or '/token'
+        client_id = client_id or self.config.get('client_id', 'frontend')
+        if refresh_token is None and self._auth_context and self._auth_context[:3] != (root_url, token_url, client_id):
+            raise RuntimeError('JOOL refresh requires the original service and client')
         rt = refresh_token if refresh_token is not None else self.refresh_token
         if not rt:
             raise RuntimeError("No refresh token available — call get_bearer_auth() first.")
@@ -338,13 +292,13 @@ class JoolConnectorV2(JoolConnector):
             url=root_url + token_url,
             data={
                 "grant_type": "refresh_token",
-                "client_id": "Frontend",
+                "client_id": client_id,
                 "refresh_token": rt,
             },
         )
         if resp.status_code != 200 or 'access_token' not in resp.json():
             self.refresh_token = None
-            raise RuntimeError(f"Refresh token exchange failed: HTTP {resp.status_code} — {resp.text}")
+            raise RuntimeError(f"JOOL token refresh failed: HTTP {resp.status_code}")
 
         self._store_tokens(resp.json())
         return self._access_token
@@ -353,7 +307,8 @@ class JoolConnectorV2(JoolConnector):
         """
         Get a bearer access token from the JOOL/Keycloak OIDC login flow.
 
-        Tries (in order): cached token → Keycloak ROPC → Authorization Code + PKCE fallback.
+        Use a matching cached token, refresh when available, then the existing
+        Keycloak direct grant and Authorization Code + PKCE fallback.
 
         Parameters
         ----------
@@ -380,23 +335,34 @@ class JoolConnectorV2(JoolConnector):
         str
             The bearer access token.
         """
+        username, password = self._resolve_credentials(USER, PASSWORD)
+        options = {**self.config, **kwargs}
+        root_url = root_url or options.get('root_url', '')
+        tenant_url = tenant_url or options.get('tenant_url', '')
+        token_url = token_url or options.get('token_url') or '/token'
+        auth_url = auth_url or options.get('auth_url') or '/auth'
+        client_id = options.get('client_id', 'frontend')
+        scope = options.get('scope', 'openid offline_access')
+        if not root_url:
+            raise ValueError('JOOL authentication requires a configured root_url')
+
+        # Do not reuse access or refresh tokens across services, clients or identities.
+        context = (root_url, token_url, client_id, tenant_url, auth_url, options.get('api_url'), username, scope)
+        if context != self._auth_context:
+            self._access_token = self.refresh_token = None
+            self._auth_context = context
         if self._token_is_valid():
             return self._access_token
-
-        username, password = self._resolve_credentials(USER, PASSWORD)
-
-        if not token_url:
-            token_url = "/token"
-        if not auth_url:
-            auth_url = "/auth"
-
-        client_id = kwargs.get("client_id", "frontend")
-        scope = kwargs.get("scope", "openid offline_access")
+        if self.refresh_token:
+            try:
+                return self.refresh_bearer_auth(root_url, token_url, client_id=client_id)
+            except RuntimeError:
+                pass
 
         errors = []
 
         # Strategy 1: Keycloak Direct Access Grant (ROPC against Keycloak's token endpoint)
-        token, kc_err = self._get_bearer_keycloak_ropec(username, password, tenant_url, client_id, scope)
+        token, kc_err = self._get_bearer_keycloak_ropec(username, password, root_url + token_url, client_id, scope)
         if token:
             return token
         if kc_err:
@@ -414,34 +380,12 @@ class JoolConnectorV2(JoolConnector):
             + "\n".join(f"  - {e}" for e in errors)
         )
 
-    def _get_bearer_ropec(self, username, password, root_url, tenant_url, token_url):
-        """Attempt Resource Owner Password Credentials grant. Returns (token, error_str)."""
-        try:
-            resp = requests.post(
-                url=root_url + token_url,
-                data={
-                    "grant_type": "password",
-                    "client_id": "Frontend",
-                    "username": username,
-                    "password": password,
-                    "scope": "Web.Api.Display Web.Api.User offline_access openid",
-                    "acr_values": f"tenant:{tenant_url}",
-                },
-            )
-            if resp.status_code == 200 and 'access_token' in resp.json():
-                self._store_tokens(resp.json())
-                return self._access_token, None
-            return None, f"HTTP {resp.status_code} from {root_url + token_url}: {resp.text[:500]}"
-        except requests.RequestException as e:
-            return None, f"RequestException: {e}"
-
-    def _get_bearer_keycloak_ropec(self, username, password, tenant_url, client_id="frontend", scope="openid offline_access"):
+    def _get_bearer_keycloak_ropec(self, username, password, keycloak_token_url, client_id, scope):
         """
         Attempt Keycloak Direct Access Grant (ROPC) against Keycloak's token endpoint.
 
         Returns (token, error_str).
         """
-        keycloak_token_url = "https://auth.prod.emm.metronlab.tech/auth/realms/PublinergieCanada/protocol/openid-connect/token"
         try:
             resp = requests.post(
                 url=keycloak_token_url,
@@ -734,54 +678,3 @@ class JoolConnectorV2(JoolConnector):
             if 'code' in params:
                 return params['code'][0]
         return None
-
-    def get_reference_data(self, reference, start_date=None, end_date=None, config=None):
-        """
-        Fetch raw data for a single reference over a date range.
-
-        Overrides the v1 method to use a cached or refreshed token when available,
-        avoiding a full re-login on every call.
-
-        :param reference: The meter/equipment reference string.
-        :param start_date: Start datetime (defaults to 1 year ago).
-        :param end_date: End datetime (defaults to now).
-        :param config: Config dict with ``root_url``, ``token_url``, ``tenant_url``,
-                       ``auth_url``, ``api_url``, ``dataset``, ``timezone``.
-                       Falls back to ``self.config`` if omitted.
-        :return: DataFrame of raw data.
-        """
-        if not start_date:
-            start_date = datetime.now() - timedelta(days=365)
-        if not end_date:
-            end_date = datetime.now()
-
-        if not config:
-            if self.config:
-                config = self.config
-            else:
-                raise Exception("No config has been set")
-
-        data = {
-            "from": start_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"),
-            "to": end_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"),
-            "selection": [reference],
-        }
-
-        # Try cached token, then refresh token, then full auth
-        if self._token_is_valid():
-            bearer_auth = self._access_token
-        else:
-            bearer_auth = None
-            if self.refresh_token:
-                try:
-                    bearer_auth = self.refresh_bearer_auth(
-                        root_url=config.get("root_url", ""),
-                        token_url=config.get("token_url", "/connect/token"),
-                    )
-                except RuntimeError:
-                    bearer_auth = None
-            if not bearer_auth:
-                bearer_auth = self.get_bearer_auth(**config)
-
-        df = self.data_call(data, bearer_auth, config, True)
-        return df

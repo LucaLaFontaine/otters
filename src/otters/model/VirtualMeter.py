@@ -1,8 +1,4 @@
-import pandas as pd
-import numpy as np
-from datetime import timedelta
-import gc
-import re 
+import re
 
 class VirtualMeter:
     def __init__(self, df):
@@ -11,35 +7,23 @@ class VirtualMeter:
     
     def cleanColNamesEMS(self, filterWords=[], index=-1, identifier=' - ', verbose=False):
         df = self.df.copy()
-        colNames = df.columns
-        # For each column name, split up the name by instance of ' - ' and then take the last instance. 
-        colNames = [' - '.join(re.split('\s-\s', x)[-2:]) for x in colNames]
-        # print(colNames)
-        # Create a big string from the columns and treat them altogether
-        x=".".join(colNames)
-
-        # remove one word at a time
-        for word in filterWords:
-            x=x.replace(word,"")
-        x=x.replace('Temperature' , 'Temp')
-        x=x.replace('Outside Air Temp' , 'OAT')
-        x=x.replace('Running' , 'On')
-        x=x.replace('Gen Assy' , 'GA')
-        x=x.replace('Percentage' , '%')
-            # x=x.replace(' °F' , '')
-        x=x.replace(r'% %' , '%')
-
-        # split up the cols again
-        colNames =x.split(".")
-        # print(colNames)
+        replacements = [(word, '') for word in filterWords] + [
+            ('Temperature', 'Temp'), ('Outside Air Temp', 'OAT'), ('Running', 'On'),
+            ('Gen Assy', 'GA'), ('Percentage', '%'), ('% %', '%'),
+        ]
+        colNames = []
+        for label in df.columns:
+            label = ' - '.join(re.split(r'\s-\s', label)[-2:])
+            for word, replacement in replacements:
+                label = label.replace(word, replacement)
+            colNames.append(label)
         df.columns = colNames
 
         if verbose==True:
             # Display columns
             print(df.columns)
 
-        self.df = df.copy()
-        gc.collect()
+        self.df = df
         return
 
 
@@ -72,12 +56,10 @@ class VirtualMeter:
         """
         df = self.df.copy()
         entities = []
+        width = 2 if paddingDigits is True else paddingDigits
         for identifier in identifiers:
             for i in range(1, identifier['maxNum']+1):
-                if paddingDigits != False:
-                    regex = re.compile(identifier['id'].replace('*', str(i).zfill(paddingDigits)).lower())
-                else:
-                    regex = re.compile(identifier['id'].replace('*', str(i)).lower())
+                regex = re.compile(identifier['id'].replace('*', str(i).zfill(width)).lower())
                 matches = [colName for colName in df.columns if re.search(regex, colName.lower())]
                 # Matches
                 if not df.loc[:, matches].empty:

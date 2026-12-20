@@ -16,22 +16,29 @@ classifiers = [
 ]
 keywords = ["energy analysis", "data science", "psychrometrics"]
 dependencies = [
-    "pandas", 
-    "pyyaml",
-    "xlwings",
-    "pymupdf",
-    "tabula-py",
-    "openpyxl",
-# "pywin32>=306", 
-#    "plotly",
-#    "kaleido==0.1.0.post1",
-#    "pdoc",
+    "numpy",
+    "pandas>=2.1",
+    "python-dateutil",
+    "pyyaml>=6.0.1",
+    "pymupdf>=1.24.11",
+    "tabula-py>=2.9.3",
+    "openpyxl>=3.1.5",
+    "requests",
+    "beautifulsoup4",
+    "psycopg2-binary",
+    "Babel>=2.10",
+    "scipy",
+    "scikit-learn>=1.4.2",
+    "plotly>=5.17",
+    "dash>=2.9",
+    "dash-bootstrap-components",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 requires-python = ">=3.9"
 
 [project.optional-dependencies]
-
+test = ["pytest", "pgserver>=0.1.4; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [project.urls]
 Homepage = "https://github.com/LucaLaFontaine/otters"

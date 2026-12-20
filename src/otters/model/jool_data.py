@@ -1,16 +1,18 @@
+import logging
+from datetime import datetime, timezone
+
 import pandas as pd
-import numpy as np
 import psycopg2
 from psycopg2.extras import execute_values
 
-from datetime import datetime
-import logging
+from otters.wrangle.wrangler import _collect_children, resample_jool_data as resample_jool_data
 
 def jool_db_conn(database="jool_data",
                         host="localhost",
                         user="postgres",
-                        password="luca",
+                        password=None,
                         port="5432"):
+    """Connect using an explicit password or libpq's configured credentials."""
     return psycopg2.connect(database=database,
                         host=host,
                         user=user,
@@ -23,51 +25,24 @@ def open_equipment_csv(equipment_csv='all_conns_in_pub.csv', delimiter=';', deci
     return df
     
 def change_children_to_parents(df):
-
-    df = df.copy()
-
-    if df['REFERENCE'].apply(lambda x: len(df.loc[df['PARENT_CHILD'] == x, "REFERENCE"].unique())).max() > 1:
-        double_parent = df['REFERENCE'].apply(lambda x: len(df.loc[df['PARENT_CHILD'] == x, "REFERENCE"])).sort_values(ascending=False)
+    edges = df[['PARENT_CHILD', 'REFERENCE']].dropna().drop_duplicates()
+    if edges['PARENT_CHILD'].duplicated().any():
         raise ValueError("There are multiple parents for one of the rows in the supplied equipment list")
-
-    def check_parent_exists(df, x):
-       check = df.loc[df['PARENT_CHILD'] == x, "REFERENCE"].unique()
-       if len(check) > 0:
-           return check[0] 
-       else:
-           return None 
-
-    df['PARENT'] = df['REFERENCE'].apply(lambda x: check_parent_exists(df, x)) 
-
-    df.drop(columns=['PARENT_CHILD', 'ATTACHED_SYSTEM'], inplace=True)
-    df.reset_index(drop=True, inplace=True)
-
-    df.drop_duplicates(inplace=True)
-
-    return df 
+    parents = edges.set_index('PARENT_CHILD')['REFERENCE']
+    df = df.drop(columns=['PARENT_CHILD', 'ATTACHED_SYSTEM'])
+    df['PARENT'] = df['REFERENCE'].map(parents)
+    return df.drop_duplicates(ignore_index=True)
 
 def update_equipment_from_csv(conn):
-    """
-    Updates or inserts equipment data from a csv from JOOL directly. You have to manually downl9oad the csv from a database in jool called luca_connections or something
-    """
-    df = open_equipment_csv()
-    df = df.loc[:, ['REFERENCE', 'NAME']]
-    df = df.dropna(axis=1)
-    df.drop_duplicates(inplace=True) 
-
-    records = df.drop_duplicates(subset=['REFERENCE']).to_dict("records")
-
+    """Import equipment rows with both a name and a reference."""
+    df = open_equipment_csv()[['REFERENCE', 'NAME']].dropna().drop_duplicates('REFERENCE')
     sql = """
         INSERT INTO Equipment (reference, name)
         VALUES %s
         ON CONFLICT (reference) DO NOTHING
     """
-    values = [(col['REFERENCE'], col['NAME']) for col in records]
-    with conn.cursor() as cur:
-        execute_values(cur, sql, values)
-        conn.commit()
-    
-    return
+    with conn, conn.cursor() as cur:
+        execute_values(cur, sql, df.itertuples(index=False, name=None))
 
 def update_equipment_parents(conn):
     df = open_equipment_csv()
@@ -97,129 +72,82 @@ def update_equipment_parents(conn):
     return
 
 def update_equipment_connections(conn):
-    """
-    Take the csv output from the connections file and use it to create all the connections in JOOL. 
-
-    Doesn't do directionality, which it shouldn't but I will have to do eventually
-    """
-    df = open_equipment_csv()
-
-    df = df.loc[:, ['REFERENCE', 'ATTACHED_SYSTEM']]
-    df.replace(np.nan, None, inplace=True)
-    
-    records = df.to_dict("records")
-    records = [(col['REFERENCE'], col['ATTACHED_SYSTEM']) for col in records]
-
-    fetch_sql = """
-        SELECT reference, equipmentID FROM equipment
-        WHERE reference = ANY(%s)
-    """ 
-    
-    values = list(set(list(sum(records, ()))))
-    values.remove(None)
-    # values = tuple(values)
-    # return values
-
-    with conn.cursor() as cur:
-        cur.execute(fetch_sql, (values, ))
-        ref_to_id = dict(cur.fetchall())  # {'EQ-001': 1, 'EQ-002': 2, ...}
-        # result = conn.cursor().fetchone()
-        conn.commit()
-
-    # return ref_to_id 
-    id_pairs = []
-    for base_ref, conn_ref in records:
-        base_id = ref_to_id.get(base_ref)
-        conn_id = ref_to_id.get(conn_ref)
-        if base_id is not None and conn_id is not None:
-            id_pairs.append((base_id, conn_id))
-        # else:
-        #     print(f"Skipping pair ({base_ref}, {conn_ref}) — reference(s) not found.")
-    upsert_sql = """
+    """Import complete attachment pairs where both equipment references are known."""
+    pairs = open_equipment_csv()[['REFERENCE', 'ATTACHED_SYSTEM']].dropna().drop_duplicates()
+    sql = """
         INSERT INTO EquipmentConnections (equipment, equipment_connection)
-        VALUES %s
-        ON CONFLICT (equipment, equipment_connection)
-        DO NOTHING
+        SELECT e.equipmentid, a.equipmentid FROM (VALUES %s) AS pair(base, attached)
+        JOIN equipment e ON e.reference = pair.base
+        JOIN equipment a ON a.reference = pair.attached
+        ON CONFLICT (equipment, equipment_connection) DO NOTHING
     """
-    with conn.cursor() as cur:
-        execute_values(cur, upsert_sql, id_pairs)
-        conn.commit()
+    with conn, conn.cursor() as cur:
+        execute_values(cur, sql, pairs.itertuples(index=False, name=None))
 
-    cur.close()
-    return 
+def _check_timestamp_type(cur):
+    cur.execute("""SELECT atttypid = 'timestamptz'::regtype FROM pg_attribute
+                   WHERE attrelid = 'timedatavalues'::regclass AND attname = 'timestamp'""")
+    column = cur.fetchone()
+    if not column or not column[0]:
+        raise ValueError('TimeDataValues.timestamp requires timestamp with time zone; migrate separately')
+
 
 def get_stream_max_date(conn, reference):
-
+    """Resume at the oldest stream watermark, including streams without readings."""
     sql = """
-    SELECT MAX(timestamp) from TimeDataValues td
-    inner join DataStreams ds on ds.DataStreamID = td.data_stream
-    inner join equipment e on e.equipmentid = ds.equipment
-    WHERE e.reference = %s;
+    SELECT MAX(td.timestamp) AS latest
+    FROM DataStreams ds
+    JOIN equipment e ON e.equipmentid = ds.equipment
+    LEFT JOIN TimeDataValues td ON td.data_stream = ds.datastreamid
+    WHERE e.reference = %s
+    GROUP BY ds.datastreamid
+    ORDER BY latest NULLS FIRST LIMIT 1
     """
     with conn.cursor() as cur:
-        cur.execute(sql, (reference, ))
-        ref_to_id = cur.fetchone()[0] # {'EQ-001': 1, 'EQ-002': 2, ...}
-    
-    if ref_to_id:
-        return ref_to_id
-    else:
-        return datetime(2000, 1, 1)
+        cur.execute(sql, (reference,))
+        row = cur.fetchone()
+    if row and row[0] is not None:
+        return row[0]
+    return datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 def update_equipment_data(conn, reference, jool, config, start_date=None, end_date=None):
-    """
-    I need this to be a class so that I can pass the jool object and the config to the class, but one thing at a time.
-    """
-    if not start_date:
-        start_date = get_stream_max_date(conn, reference)
-    if not end_date: 
-        end_date = datetime.now()
-        
-    data = {
-        "from": start_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"), 
-        "to": end_date.strftime(format="%Y-%m-%dT%H:%M:00.000Z"),
-        "selection" : [reference],
-    }
-    logging.info(f"updating reference {reference} from {data['from']} to {data['to']}")
-    bearer_auth = jool.get_bearer_auth(**config)
-    df = jool.data_call(data, bearer_auth, config, True)
-    # return df
-    # cur = conn.cursor()
-    cur = conn.cursor()
-    for channel in df['CHANNEL.REFERENCE'].unique():
-        channel_df = df.loc[df['CHANNEL.REFERENCE'] == channel, :]
-        try: 
-            cur.execute("BEGIN;")
-            ds_values = [(col['CHANNEL.REFERENCE'], col['METER.REFERENCE'], col['CHANNEL.CNL_DAC_UNIT']) for col in channel_df.loc[:, ['CHANNEL.REFERENCE', 'METER.REFERENCE','CHANNEL.CNL_DAC_UNIT']].drop_duplicates().to_dict('records')]
-            data_stream_sql = """
-            INSERT INTO DataStreams (name, equipment, unit)
-            SELECT DISTINCT ON (f.v1, e.EquipmentID) f.v1, e.EquipmentID, f.v3 
-            FROM (values %s) as f(v1, v2, v3)
-            JOIN Equipment as e on e.reference = f.v2
-            ON CONFLICT (name, equipment) 
-            DO UPDATE SET unit = EXCLUDED.unit;
-            """
+    """Import all channels for one meter atomically. Legacy local times need a separate migration."""
+    with conn, conn.cursor() as cur:
+        _check_timestamp_type(cur)
+        if start_date is None:
+            start_date = get_stream_max_date(conn, reference)
 
-            td_values = [(col['Timestamp'], col['RAWDATA.VALUE'], col['CHANNEL.REFERENCE']) for col in channel_df.reset_index().loc[:, ['Timestamp','RAWDATA.VALUE', 'CHANNEL.REFERENCE']].drop_duplicates().to_dict('records')]
-            time_data_sql = """
-            INSERT INTO TimeDataValues (timestamp, value, data_stream)
-            SELECT DISTINCT ON (f.v1, ds.datastreamid) f.v1, f.v2, ds.datastreamid
-            FROM (values %s) f(v1, v2, v3)
-            JOIN DataStreams as ds on ds.name = f.v3
-            ON CONFLICT (timestamp, data_stream) 
-            DO UPDATE SET value = EXCLUDED.value;
-            """
-            execute_values(cur, data_stream_sql, ds_values)
-            execute_values(cur, time_data_sql, td_values)
-            # logging.info(ds_values)
-            cur.execute("END;")
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            print(f"Transaction on {channel} failed:", e)
-        
-    cur.close()
-    logging.info(f"update of {reference} complete")
-    return 
+        df = jool.get_reference_data(reference, start_date=start_date, end_date=end_date, config=config)
+        if df.empty:
+            return
+        if not df['METER.REFERENCE'].eq(reference).fillna(False).all():
+            raise ValueError('Response contains readings for another meter')
+        if df.index.tz is None or df.index.hasnans or df['CHANNEL.REFERENCE'].isna().any():
+            raise ValueError('Each reading needs a timezone-aware timestamp and a channel')
+
+        for channel, group in df.groupby('CHANNEL.REFERENCE', sort=False):
+            unit = group['CHANNEL.CNL_DAC_UNIT'].iloc[0]
+            cur.execute("""
+                INSERT INTO DataStreams (name, equipment, unit)
+                SELECT %s, equipmentid, %s FROM Equipment WHERE reference = %s
+                ON CONFLICT (name, equipment) DO UPDATE SET unit = EXCLUDED.unit
+                RETURNING datastreamid
+            """, (channel, None if pd.isna(unit) else unit, reference))
+            stream = cur.fetchone()
+            if not stream:
+                raise ValueError(f'Unknown meter: {reference}')
+
+            # Use the exact stream just resolved, never a name shared by other meters.
+            readings = group['RAWDATA.VALUE'].reset_index().drop_duplicates()
+            if readings.iloc[:, 0].duplicated().any():
+                raise ValueError(f'Conflicting readings for {reference}/{channel}')
+            values = [(ts.to_pydatetime(), value, stream[0])
+                      for ts, value in readings.itertuples(index=False, name=None)]
+            execute_values(cur, """
+                INSERT INTO TimeDataValues (timestamp, value, data_stream) VALUES %s
+                ON CONFLICT (timestamp, data_stream) DO UPDATE SET value = EXCLUDED.value
+            """, values)
+    logging.info('Update of %s complete', reference)
 
 def get_all_equipment(conn):
     cur = conn.cursor()
@@ -232,65 +160,30 @@ def get_all_equipment(conn):
 
     return df
 
-def get_all_children(conn, ref,recursive=False, connections=None):
-    cur = conn.cursor()
-    ref_col = "reference"
-    child_col = "child"
-    
-    if not connections:
-        connections = {}
+def get_all_children(conn, ref, recursive=False, connections=None):
+    with conn.cursor() as cur:
+        def lookup(parent):
+            cur.execute('''SELECT child.reference FROM equipment parent
+                           JOIN equipment child ON child.parent = parent.equipmentid
+                           WHERE parent.reference = %s ORDER BY child.equipmentid''', (parent,))
+            return [row[0] for row in cur.fetchall()]
 
-    children_sql = """
-    select e1.reference, e2.reference as child from Equipment e1
-    left join Equipment e2 on e1.equipmentid = e2.parent
-    where e1.reference = %s
-    """
-    cur.execute(children_sql, (ref, ))
-    df = pd.DataFrame(cur.fetchall(), columns=[desc.name for desc in cur.description])
-
-    children = df.loc[df[ref_col] == ref, child_col].unique().tolist()
-    children = filter(lambda x: x==x, children)
-    
-    connections.setdefault("children", []).extend(children)
-    
-    if recursive:
-        for child in children:
-            connections = get_all_children(child, df, recursive=recursive, connections=connections)
-    
-    return connections
+        return _collect_children(ref, lookup, recursive, connections)
 
 def get_all_connections(conn, ref, recursive=False, get_attachments=True, connections=None):
-    cur = conn.cursor()
-    ref_col = "reference"
-    attached_col = "connection"
-
-    connections = get_all_children(conn, ref, recursive=False, connections=None)
-    
-    # Get the attachments at just this level
-    attached_sql = """
-    SELECT e.reference as reference, e1.reference as connection from EquipmentConnections ec
-    left join Equipment e on ec.equipment = e.equipmentid
-    left join Equipment e1 on ec.equipment_connection = e1.equipmentid
-    where e.reference = %s
-    """
-    cur.execute(attached_sql, (ref, ))
-    df = pd.DataFrame(cur.fetchall(), columns=[desc.name for desc in cur.description])
-
+    connections = get_all_children(conn, ref, recursive=recursive, connections=connections)
+    attached = connections.setdefault('attached', [])
     if get_attachments:
-        attachments = df.loc[df[ref_col] == ref, attached_col].unique().tolist()
-        attachments = filter(lambda x: x==x, attachments)
-    else:
-        attachments = []
-    connections.setdefault("attached", []).extend(attachments)
-
-
-    if recursive:
-        for child in connections["children"]:
-            connections = get_all_children(conn, child, recursive=recursive, connections=connections)
-
-    return {name: list(set(values)) for name, values in connections.items()}
+        with conn.cursor() as cur:
+            cur.execute('''SELECT a.reference FROM equipmentconnections ec
+                           JOIN equipment e ON ec.equipment = e.equipmentid
+                           JOIN equipment a ON ec.equipment_connection = a.equipmentid
+                           WHERE e.reference = %s AND a.reference IS NOT NULL''', (ref,))
+            attached.extend(row[0] for row in cur.fetchall() if row[0] not in attached)
+    return connections
 
 def get_equipment_data(conn, reference, start_date="", end_date=""):
+    """Return a UTC-indexed frame. Bounds without an explicit offset are UTC."""
     sql = """
     SELECT
         e.reference AS equipment,
@@ -310,35 +203,18 @@ def get_equipment_data(conn, reference, start_date="", end_date=""):
     ORDER BY
         tdv.timestamp;
     """
-    if not start_date:
-        start_date = datetime(2000, 1, 1)
-    if not end_date:
-        end_date = datetime.now()
-
-    df = pd.read_sql_query(sql, conn, params=(reference, start_date, end_date))
-
-    df_piv = df.pivot_table(index='timestamp', columns='datastream', values='value')
-
-    return df_piv
-
-def resample_jool_data(df, period="15min"):
-
-    if df.empty:
-        return df    
-    
-    max_cols = [col for col in df.columns if "ETAT" in col]
-    mean_cols = [col for col in df.columns if col not in max_cols]
-
-    df_max = df.loc[:, max_cols].resample(period).max()
-    df_mean = df.loc[:, mean_cols].resample(period).mean()
-
-    df = pd.concat([df_max, df_mean], axis=1)
-
-    return df
+    start = pd.to_datetime(start_date or '2000-01-01', utc=True).to_pydatetime()
+    end = pd.to_datetime(end_date or datetime.now(timezone.utc), utc=True).to_pydatetime()
+    with conn.cursor() as cur:
+        _check_timestamp_type(cur)
+        cur.execute(sql, (reference, start, end))
+        df = pd.DataFrame(cur.fetchall(), columns=[col.name for col in cur.description])
+    df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
+    return df.pivot(index='timestamp', columns='datastream', values='value')
 
 def get_list_connections(conn, reference, children=True, attachments=True):
+    if not children and not attachments:
+        return []
     connections = get_all_connections(conn, reference, get_attachments=attachments)
-    connections = [ref for ref_type in connections.values() for ref in ref_type]
-    connections = list(set(connections))
-    connections = [connection for connection in connections if connection]
-    return connections
+    refs = connections['children'] if children else []
+    return list(dict.fromkeys(refs + connections['attached']))

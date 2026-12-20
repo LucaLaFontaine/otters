@@ -1,9 +1,6 @@
 # Plotly's Figure Friday challenge. See more info here: https://community.plotly.com/t/figure-friday-2024-week-32/86401
-import dash
-import pandas as pd
-from dash import Dash, html, dcc, Input, Output, State, callback, Patch
+from dash import Dash, html, dcc, Input, Output
 import dash_bootstrap_components as dbc
-import plotly.graph_objects as go
 
 class RegressionViewer(Dash):
     def __init__(self, models, mapping=None, external_stylesheets=[dbc.themes.BOOTSTRAP], port=8050):

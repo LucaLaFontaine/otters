@@ -1,8 +1,16 @@
 pandas >= 2.1.0
 pyyaml >= 6.0.1
-pywin32 == 306
+pywin32 >= 306; sys_platform == 'win32'
+numpy
+python-dateutil
+requests
+beautifulsoup4
+Babel >= 2.10
+scipy
+dash >= 2.9
+dash-bootstrap-components
 plotly >= 5.17.0
-kaleido == 0.1.0.post1
+kaleido == 0.1.0.post1; sys_platform == 'win32'
 pdoc >= 14.1.0
 scikit-learn >= 1.4.2
 jpype1 >= 1.5.0
@@ -12,4 +20,4 @@ psycopg2-binary
 myst_parser
 sphinx
 pydata_sphinx_theme
-openpyxl
+openpyxl >= 3.1.5
