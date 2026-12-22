@@ -111,9 +111,20 @@ def get_stream_max_date(conn, reference):
     return datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 def update_equipment_data(conn, reference, jool, config, start_date=None, end_date=None):
-    """Import all channels for one meter atomically. Legacy local times need a separate migration."""
+    """Import all channels for one meter atomically. Legacy local times need a separate migration.
+
+    Current values are refreshed in place: the readings upsert names jool_v2's
+    partial unique index on (data_stream, "timestamp") WHERE superseded_at IS NULL
+    as its conflict arbiter, so it needs no full unique index to plan. The supersede
+    machinery (superseded_at, quality, upload) stays reserved for a future writer
+    that inserts a new row and stamps the old one. The get_stream_max_date fallback
+    is not supersede-aware; jool_v2 callers should pass start_date explicitly.
+    """
     with conn, conn.cursor() as cur:
         _check_timestamp_type(cur)
+        cur.execute('SELECT equipmentid FROM Equipment WHERE reference = %s', (reference,))
+        if cur.fetchone() is None:
+            raise RuntimeError(f'Reference {reference} has no equipment row')
         if start_date is None:
             start_date = get_stream_max_date(conn, reference)
 
@@ -144,8 +155,10 @@ def update_equipment_data(conn, reference, jool, config, start_date=None, end_da
             values = [(ts.to_pydatetime(), value, stream[0])
                       for ts, value in readings.itertuples(index=False, name=None)]
             execute_values(cur, """
-                INSERT INTO TimeDataValues (timestamp, value, data_stream) VALUES %s
-                ON CONFLICT (timestamp, data_stream) DO UPDATE SET value = EXCLUDED.value
+                INSERT INTO TimeDataValues ("timestamp", value, data_stream)
+                VALUES %s
+                ON CONFLICT (data_stream, "timestamp") WHERE superseded_at IS NULL
+                DO UPDATE SET value = EXCLUDED.value;
             """, values)
     logging.info('Update of %s complete', reference)
 

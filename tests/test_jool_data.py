@@ -30,7 +30,8 @@ def conn(postgres):
                 CREATE TEMP TABLE datastreams (datastreamid serial PRIMARY KEY, name text,
                                                equipment int, unit text, UNIQUE(name, equipment));
                 CREATE TEMP TABLE timedatavalues (timestamp timestamptz, value float CHECK (value >= 0),
-                                                  data_stream int, UNIQUE(timestamp, data_stream));
+                                                   data_stream int, superseded_at timestamptz);
+                CREATE UNIQUE INDEX ON timedatavalues (data_stream, "timestamp") WHERE superseded_at IS NULL;
                 INSERT INTO equipment (reference) VALUES ('A'), ('B');
                 INSERT INTO datastreams (name, equipment) VALUES ('power', 2);
                 INSERT INTO timedatavalues VALUES ('2025-11-02 05:30Z', 99, 1);
@@ -148,6 +149,28 @@ def test_import_rejects_readings_for_a_different_reference(conn, client):
         row.append('B')
     with pytest.raises(ValueError, match='meter'):
         db.update_equipment_data(conn, 'A', jool, jool.config)
+
+
+def test_import_conflicts_only_with_current_rows(conn, client):
+    jool, _, _ = client
+    with conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO datastreams (name, equipment) VALUES ('power', 1) RETURNING datastreamid")
+        stream, = cur.fetchone()
+        cur.execute("INSERT INTO timedatavalues VALUES (%s, 50, %s, NULL), (%s, 60, %s, %s)",
+                    ('2025-11-02 05:30Z', stream, '2025-11-02 05:30Z', stream, '2025-11-02 06:00Z'))
+    db.update_equipment_data(conn, 'A', jool, jool.config,
+                             start_date=datetime(2025, 11, 2, 4, 0, tzinfo=timezone.utc))
+    with conn.cursor() as cur:
+        cur.execute('''SELECT value, superseded_at IS NULL FROM timedatavalues
+                       WHERE data_stream = %s ORDER BY value''', (stream,))
+        assert cur.fetchall() == [(1, True), (2, True), (60, False)]
+
+
+def test_import_rejects_unknown_reference_before_calling_the_api(conn, client):
+    jool, post, _ = client
+    with pytest.raises(RuntimeError, match='equipment row'):
+        db.update_equipment_data(conn, 'Z', jool, jool.config)
+    post.assert_not_called()
 
 
 @pytest.mark.parametrize('complete', [True, False])
